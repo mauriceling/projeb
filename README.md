@@ -1,96 +1,226 @@
-# Project Entries Binder: A Command-Line Interface (CLI)-based Electronic Notebook / Binder
+# ProjEB (Project Electronic Book)
+
+A command-line based electronic laboratory notebook (ELN) system that helps researchers and developers organize their work through notebooks, entries, notes, and tags.
 
 [![SWH](https://archive.softwareheritage.org/badge/origin/https://github.com/mauriceling/projeb/)](https://archive.softwareheritage.org/browse/origin/directory/?origin_url=https://github.com/mauriceling/projeb/)
 
-## Overview
-
-Project Entries Binder (ProjEB) is a Command-Line Interface (CLI)-based Electronic Notebook / Binder designed to help you manage project entries, notebooks, and notes efficiently. It is built with Python and offers a variety of features to organize and search your project-related information.
-
 ## Features
 
-### 1. Initialization
+### Notebook Management
+- Create and manage multiple notebooks
+- Add descriptions and status (active/archived)
+- Unique naming with timestamps
+- List all notebooks
+- Archive/activate notebooks
 
-- **Initialize Database**: Set up the database and attachments directory based on the configuration file (`configuration.ini`).
+### Entry Management
+- Create entries within notebooks
+- Add text content and attachments
+- Tag entries for organization
+- Unique titles within each notebook
+- Search by title, content, or tags
 
-### 2. Notebook Management
+### Note Management
+- Add notes to existing entries
+- Support for text content and attachments
+- Tag-based organization
+- Chronological tracking
 
-- **Create Notebook**: Create a new notebook to organize your entries.
-- **List Notebooks**: List all existing notebooks with their names and states.
-- **Rename Notebook**: Rename an existing notebook.
-- **Archive Notebook**: Archive a notebook to hide it from the active list.
-- **Activate Notebook**: Reactivate an archived notebook.
+### Tag System
+- Create and manage tags
+- Tag merging capability
+- Apply tags to entries and notes
+- Search by tags
+- Rename and merge tags
 
-### 3. Entry Management
+### File Management
+- Secure attachment handling
+- Automatic file renaming
+- Original filename preservation
+- Organized storage structure
 
-- **Create Entry**: Create a new entry with a title, content, and optional notebook, file attachment, and tags.
-- **List Entries**: List all entries with their titles, creation dates, and associated notebooks.
-- **Read Entry**: Read the content of an entry by its title.
-- **Search Entries**: Search for entries based on keywords.
-- **Search Entries by Tag**: Search for entries based on tags.
+### Search Capabilities
+- Full-text search across entries and notes
+- Tag-based filtering
+- Combined search queries
 
-### 4. Note Management
+### Data Management
+- Export functionality (JSON format)
+- Import capability
+- Backup and restore features
+- Data integrity protection
 
-- **Create Note**: Create a new note for an existing entry with optional file attachment and tags.
-- **List Notes**: List all notes for a specific entry.
-- **Search Notes**: Search for notes based on keywords.
-- **Search Notes by Tag**: Search for notes based on tags.
+## Installation
 
-## Usage
+1. Clone the repository:
+```bash
+git clone https://github.com/yourusername/projeb.git
+cd projeb
+```
 
-### Command-Line Interface
-
-ProjEB provides a comprehensive CLI for managing your notebooks, entries, and notes. Here are some examples of how to use the CLI:
-
-- **Create a Notebook**:
-  ```bash
-  python peb.py create_notebook --name "My Notebook"
-  ```
-
-- **Create an Entry**:
-  ```bash
-  python peb.py create --title "My Entry" --content "This is the content of my entry." --notebook "My Notebook" --file "path/to/file" --tags "tag1" "tag2"
-  ```
-
-- **Create a Note**:
-  ```bash
-  python peb.py create_note --entry_title "My Entry" --content "This is a note for my entry." --file "path/to/file" --tags "noteTag1" "noteTag2"
-  ```
-
-- **List Entries**:
-  ```bash
-  python peb.py list
-  ```
-
-- **Read an Entry**:
-  ```bash
-  python peb.py read --title "My Entry"
-  ```
-
-- **Search Entries**:
-  ```bash
-  python peb.py search_entries --keyword "search term"
-  ```
+2. Install dependencies:
+```bash
+pip install -r requirements.txt
+```
 
 ## Configuration
 
-Ensure you have a `configuration.ini` file with the following structure:
+The system uses `configuration.ini` for settings:
 
 ```ini
 [database]
-file = your_database_file.db
+file = project_binder.db
 
 [attachments]
-dir = your_attachments_directory
+dir = attachments
+
+[backup]
+dir = backups
+
+[export]
+dir = exports
 ```
 
-## License
+## Usage Examples
 
-This project is licensed under the GNU General Public License v3.0. See the [LICENSE](LICENSE) file for details.
+### Basic Operations
+
+1. Initialize the system:
+```bash
+python peb.py init
+```
+
+2. Create a notebook:
+```bash
+python peb.py create-notebook --name "Lab Work 2025" --description "Laboratory experiments"
+```
+
+3. Create an entry:
+```bash
+python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 001" --content "Initial setup" --tags "setup,test"
+```
+
+4. Add attachments:
+```bash
+python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 002" --attachments "data.csv,results.png"
+```
+
+### Note Management
+
+1. Add a note to an entry:
+```bash
+python peb.py create-note --notebook "Lab Work 2025" --entry "Experiment 001" --content "Updated protocol"
+```
+
+2. List notes:
+```bash
+python peb.py list-notes --notebook "Lab Work 2025" --entry "Experiment 001"
+```
+
+### Tag Operations
+
+1. List all tags:
+```bash
+python peb.py list-tags
+```
+
+2. Rename a tag:
+```bash
+python peb.py rename-tag --old-tag "setup" --new-tag "initialization"
+```
+
+3. Merge tags:
+```bash
+python peb.py merge-tags --tags "test,validation" --new-tag "verification"
+```
+
+### Search Functions
+
+1. Search entries:
+```bash
+python peb.py search --query "protocol"
+```
+
+2. Search with tag filter:
+```bash
+python peb.py search --query "results" --tag "analysis"
+```
+
+### Data Management
+
+1. Export data:
+```bash
+python peb.py export --format json --output "export_data.json"
+```
+
+2. Create backup:
+```bash
+python peb.py backup --output "projeb_backup.zip"
+```
+
+3. Restore from backup:
+```bash
+python peb.py restore --backup-file "projeb_backup.zip"
+```
+
+## Sample Workflow
+
+A batch file (`use_peb.bat`) is provided with sample commands demonstrating typical workflow:
+
+```bash
+use_peb.bat
+```
+
+## API Mode
+
+ProjEB can run in two modes:
+- CLI mode (default): Results displayed on screen
+- API mode: Results returned programmatically
+```bash
+python peb.py --api <command>
+```
+
+## Testing
+
+Run the test suite:
+```bash
+python -m pytest test_peb.py
+python -m pytest test_use_peb.py
+```
+
+## Project Structure
+
+```
+projeb/
+├── peb.py              # Main application
+├── database.py         # Database operations
+├── configuration.ini   # Configuration file
+├── requirements.txt    # Dependencies
+├── use_peb.bat        # Sample commands
+├── test_peb.py        # Unit tests
+└── test_use_peb.py    # Integration tests
+```
+
+## Requirements
+
+- Python 3.6 or later
+- SQLite3
+- Dependencies listed in requirements.txt
 
 ## Contributing
 
-Contributions are welcome! Please create an issue or pull request with your suggestions or improvements.
+1. Fork the repository
+2. Create your feature branch
+3. Commit your changes
+4. Push to the branch
+5. Create a Pull Request
 
-## Contact
+## License
 
-For questions or support, please contact [mauriceling](https://github.com/mauriceling).
+This project is licensed under the MIT License - see the LICENSE file for details.
+
+## Acknowledgments
+
+- SQLite for database operations
+- Python community for libraries
+- Contributors and testers
