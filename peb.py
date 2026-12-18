@@ -1,6 +1,7 @@
 import argparse
 import sys
 import os
+import sqlite3
 import configparser
 from pathlib import Path
 from database import Database
@@ -13,6 +14,7 @@ import zipfile
 class ProjEB:
     def __init__(self, api_mode=False):
         self.api_mode = api_mode
+        self.db = None
         self.config = self._load_config()
         try:
             self.db = Database(self.config['database']['file'])
@@ -21,6 +23,8 @@ class ProjEB:
                 raise RuntimeError("Database connection failed")
             self._ensure_directories()
         except (sqlite3.Error, OSError, RuntimeError) as e:
+            if self.db is not None:
+                self.db.close()
             raise RuntimeError(f"Database initialization failed: {str(e)}")
 
     def _load_config(self):
@@ -317,7 +321,8 @@ class ProjEB:
                 
             with zipfile.ZipFile(backup_path, 'r') as backup_zip:
                 # Close current database connection
-                self.db.close()
+                if self.db is not None:
+                    self.db.close()
                 
                 # Get database path
                 db_path = Path(self.config['database']['file'])
@@ -334,6 +339,8 @@ class ProjEB:
                 
                 # Reconnect to database
                 self.db = Database(str(db_path))
+                if not self.db.connect():
+                    raise RuntimeError("Database connection failed")
                 
             return self._output("Restore completed successfully")
         except Exception as e:
@@ -432,38 +439,42 @@ def main():
     # Initialize ProjEB
     peb = ProjEB(api_mode=args.api)
 
-    # Execute command
-    if args.command == 'create-notebook':
-        result = peb.create_notebook(args)
-    elif args.command == 'list-notebooks':
-        result = peb.list_notebooks(args)
-    elif args.command == 'create-entry':
-        result = peb.create_entry(args)
-    elif args.command == 'list-tags':
-        result = peb.list_tags(args)
-    elif args.command == 'merge-tags':
-        result = peb.merge_tags(args)
-    elif args.command == 'create-note':
-        result = peb.create_note(args)
-    elif args.command == 'list-notes':
-        result = peb.list_notes(args)
-    elif args.command == 'search':
-        result = peb.search(args)
-    elif args.command == 'export':
-        result = peb.export_data(args)
-    elif args.command == 'import':
-        result = peb.import_data(args)
-    elif args.command == 'backup':
-        result = peb.backup(args)
-    elif args.command == 'restore':
-        result = peb.restore(args)
-    else:
-        parser.print_help()
-        sys.exit(1)
+    try:
+        # Execute command
+        if args.command == 'create-notebook':
+            result = peb.create_notebook(args)
+        elif args.command == 'list-notebooks':
+            result = peb.list_notebooks(args)
+        elif args.command == 'create-entry':
+            result = peb.create_entry(args)
+        elif args.command == 'list-tags':
+            result = peb.list_tags(args)
+        elif args.command == 'merge-tags':
+            result = peb.merge_tags(args)
+        elif args.command == 'create-note':
+            result = peb.create_note(args)
+        elif args.command == 'list-notes':
+            result = peb.list_notes(args)
+        elif args.command == 'search':
+            result = peb.search(args)
+        elif args.command == 'export':
+            result = peb.export_data(args)
+        elif args.command == 'import':
+            result = peb.import_data(args)
+        elif args.command == 'backup':
+            result = peb.backup(args)
+        elif args.command == 'restore':
+            result = peb.restore(args)
+        else:
+            parser.print_help()
+            sys.exit(1)
 
-    # Return result if in API mode
-    if args.api:
-        sys.exit(0 if result.get('data') is not None else 1)
+        # Return result if in API mode
+        if args.api:
+            sys.exit(0 if result.get('data') is not None else 1)
+    finally:
+        if peb.db is not None:
+            peb.db.close()
 
 if __name__ == '__main__':
     main()

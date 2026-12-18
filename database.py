@@ -11,12 +11,15 @@ class Database:
         self.create_database()
 
     def connect(self):
-        """Create a database connection."""
+        """Return the active database connection, creating one if needed."""
+        if self.conn is not None:
+            return self.conn
         try:
             self.conn = sqlite3.connect(self.db_file)
             return self.conn
         except sqlite3.Error as e:
             print(f"Error connecting to database: {e}")
+            self.conn = None
             return None
 
     def create_database(self):
@@ -100,6 +103,8 @@ class Database:
                 c.execute(sql_create_note_tags)
                 conn.commit()
             except sqlite3.Error as e:
+                if conn.in_transaction:
+                    conn.rollback()
                 print(f"Error creating database tables: {e}")
         else:
             print("Error: Cannot create database connection.")
@@ -109,6 +114,8 @@ class Database:
         sql = """INSERT INTO notebooks(name, description, created_at)
                  VALUES(?, ?, ?)"""
         conn = self.connect()
+        if conn is None:
+            return None
         try:
             cur = conn.cursor()
             cur.execute(sql, (name, description, datetime.datetime.now()))
@@ -116,6 +123,8 @@ class Database:
             conn.commit()
             return notebook_id
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error creating notebook: {e}")
             return None
 
@@ -124,6 +133,8 @@ class Database:
         sql = """SELECT id, name, description, created_at, status 
                  FROM notebooks ORDER BY created_at DESC"""
         conn = self.connect()
+        if conn is None:
+            return []
         try:
             cur = conn.cursor()
             cur.execute(sql)
@@ -137,6 +148,8 @@ class Database:
         sql = """INSERT INTO entries(notebook_id, title, content, created_at)
                  VALUES(?, ?, ?, ?)"""
         conn = self.connect()
+        if conn is None:
+            return None
         try:
             cur = conn.cursor()
             cur.execute(sql, (notebook_id, title, content, datetime.datetime.now()))
@@ -149,6 +162,8 @@ class Database:
             conn.commit()
             return entry_id
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error creating entry: {e}")
             return None
 
@@ -158,13 +173,18 @@ class Database:
         sql = """INSERT INTO attachments(original_name, stored_name, entry_id, 
                  note_id, created_at) VALUES(?, ?, ?, ?, ?)"""
         
+        conn = self.connect()
+        if conn is None:
+            return None
         try:
-            cur = self.conn.cursor()
+            cur = conn.cursor()
             cur.execute(sql, (Path(file_path).name, stored_name, entry_id, 
                             note_id, datetime.datetime.now()))
-            self.conn.commit()
+            conn.commit()
             return stored_name
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error adding attachment: {e}")
             return None
 
@@ -173,6 +193,8 @@ class Database:
         sql = """INSERT INTO notes(entry_id, content, created_at)
                  VALUES(?, ?, ?)"""
         conn = self.connect()
+        if conn is None:
+            return None
         try:
             cur = conn.cursor()
             cur.execute(sql, (entry_id, content, datetime.datetime.now()))
@@ -185,6 +207,8 @@ class Database:
             conn.commit()
             return note_id
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error creating note: {e}")
             return None
 
@@ -193,12 +217,16 @@ class Database:
         sql = """INSERT INTO tags(name, description)
                  VALUES(?, ?)"""
         conn = self.connect()
+        if conn is None:
+            return None
         try:
             cur = conn.cursor()
             cur.execute(sql, (name, description))
             conn.commit()
             return cur.lastrowid
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error creating tag: {e}")
             return None
 
@@ -207,12 +235,16 @@ class Database:
         sql = """INSERT INTO entry_tags(entry_id, tag_id)
                  VALUES(?, ?)"""
         conn = self.connect()
+        if conn is None:
+            return False
         try:
             cur = conn.cursor()
             cur.execute(sql, (entry_id, tag_id))
             conn.commit()
             return True
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error adding tag to entry: {e}")
             return False
 
@@ -221,12 +253,16 @@ class Database:
         sql = """INSERT INTO note_tags(note_id, tag_id)
                  VALUES(?, ?)"""
         conn = self.connect()
+        if conn is None:
+            return False
         try:
             cur = conn.cursor()
             cur.execute(sql, (note_id, tag_id))
             conn.commit()
             return True
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error adding tag to note: {e}")
             return False
 
@@ -236,6 +272,8 @@ class Database:
                  FROM tags 
                  ORDER BY name"""
         conn = self.connect()
+        if conn is None:
+            return []
         try:
             cur = conn.cursor()
             cur.execute(sql)
@@ -252,6 +290,8 @@ class Database:
                  WHERE et.entry_id = ?
                  ORDER BY t.name"""
         conn = self.connect()
+        if conn is None:
+            return []
         try:
             cur = conn.cursor()
             cur.execute(sql, (entry_id,))
@@ -268,6 +308,8 @@ class Database:
                  WHERE nt.note_id = ?
                  ORDER BY t.name"""
         conn = self.connect()
+        if conn is None:
+            return []
         try:
             cur = conn.cursor()
             cur.execute(sql, (note_id,))
@@ -287,6 +329,8 @@ class Database:
                       JOIN note_tags nt ON n.id = nt.note_id
                       WHERE nt.tag_id = ?"""
         conn = self.connect()
+        if conn is None:
+            return {'entries': [], 'notes': []}
         try:
             cur = conn.cursor()
             # Get tagged entries
@@ -326,6 +370,8 @@ class Database:
             params = ()
 
         conn = self.connect()
+        if conn is None:
+            return []
         try:
             cur = conn.cursor()
             cur.execute(sql, params)
@@ -340,6 +386,8 @@ class Database:
                  WHERE entry_id = ?
                  ORDER BY created_at DESC"""
         conn = self.connect()
+        if conn is None:
+            return []
         try:
             cur = conn.cursor()
             cur.execute(sql, (entry_id,))
@@ -366,6 +414,8 @@ class Database:
             params = (f"%{query}%", f"%{query}%")
 
         conn = self.connect()
+        if conn is None:
+            return []
         try:
             cur = conn.cursor()
             cur.execute(sql, params)
@@ -377,6 +427,8 @@ class Database:
     def merge_tags(self, old_tag_ids, new_tag_name):
         """Merge multiple tags into a new tag."""
         conn = self.connect()
+        if conn is None:
+            return None
         try:
             # Create new tag
             cur = conn.cursor()
@@ -411,6 +463,8 @@ class Database:
             conn.commit()
             return new_tag_id
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error merging tags: {e}")
             return None
 
@@ -420,12 +474,16 @@ class Database:
                  SET status = ?
                  WHERE id = ?"""
         conn = self.connect()
+        if conn is None:
+            return False
         try:
             cur = conn.cursor()
             cur.execute(sql, (status, notebook_id))
             conn.commit()
             return True
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error updating notebook status: {e}")
             return False
 
@@ -435,18 +493,24 @@ class Database:
                  SET name = ?
                  WHERE id = ?"""
         conn = self.connect()
+        if conn is None:
+            return False
         try:
             cur = conn.cursor()
             cur.execute(sql, (new_name, tag_id))
             conn.commit()
             return True
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error renaming tag: {e}")
             return False
 
     def delete_tag(self, tag_id):
         """Delete a tag and its relationships."""
         conn = self.connect()
+        if conn is None:
+            return False
         try:
             cur = conn.cursor()
             cur.execute("DELETE FROM entry_tags WHERE tag_id = ?", (tag_id,))
@@ -455,6 +519,8 @@ class Database:
             conn.commit()
             return True
         except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
             print(f"Error deleting tag: {e}")
             return False
 
@@ -463,6 +529,8 @@ class Database:
         sql = """SELECT * FROM notebooks
                  WHERE name = ?"""
         conn = self.connect()
+        if conn is None:
+            return None
         try:
             cur = conn.cursor()
             cur.execute(sql, (name,))
@@ -476,6 +544,8 @@ class Database:
         sql = """SELECT * FROM entries
                  WHERE notebook_id = ? AND title = ?"""
         conn = self.connect()
+        if conn is None:
+            return None
         try:
             cur = conn.cursor()
             cur.execute(sql, (notebook_id, title))
@@ -498,6 +568,8 @@ class Database:
             params = (note_id,)
             
         conn = self.connect()
+        if conn is None:
+            return []
         try:
             cur = conn.cursor()
             cur.execute(sql, params)
@@ -511,6 +583,8 @@ class Database:
         sql = """SELECT * FROM tags
                  WHERE name = ?"""
         conn = self.connect()
+        if conn is None:
+            return None
         try:
             cur = conn.cursor()
             cur.execute(sql, (name,))
@@ -520,6 +594,27 @@ class Database:
             return None
 
     def close(self):
-        """Close the database connection."""
-        if self.conn:
-            self.conn.close()
+        """Close the database connection idempotently."""
+        conn = getattr(self, 'conn', None)
+        if conn is not None:
+            try:
+                conn.close()
+            finally:
+                self.conn = None
+
+    def __enter__(self):
+        """Enter runtime context and ensure connection is established."""
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        """Exit runtime context and close the database connection."""
+        self.close()
+        return False
+
+    def __del__(self):
+        """Ensure the database connection is closed upon garbage collection."""
+        try:
+            self.close()
+        except Exception:
+            pass
