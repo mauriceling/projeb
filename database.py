@@ -4,6 +4,10 @@ import datetime
 import uuid
 from pathlib import Path
 
+def _now():
+    """Return the current local time as 'YYYY-MM-DD HH:MM:SS.ffffff'."""
+    return datetime.datetime.now().isoformat(sep=' ')
+
 class Database:
     def __init__(self, db_file):
         self.db_file = db_file
@@ -118,7 +122,7 @@ class Database:
             return None
         try:
             cur = conn.cursor()
-            cur.execute(sql, (name, description, datetime.datetime.now()))
+            cur.execute(sql, (name, description, _now()))
             notebook_id = cur.lastrowid
             conn.commit()
             return notebook_id
@@ -152,7 +156,7 @@ class Database:
             return None
         try:
             cur = conn.cursor()
-            cur.execute(sql, (notebook_id, title, content, datetime.datetime.now()))
+            cur.execute(sql, (notebook_id, title, content, _now()))
             entry_id = cur.lastrowid
             
             if attachments:
@@ -179,7 +183,7 @@ class Database:
         try:
             cur = conn.cursor()
             cur.execute(sql, (Path(file_path).name, stored_name, entry_id, 
-                            note_id, datetime.datetime.now()))
+                            note_id, _now()))
             conn.commit()
             return stored_name
         except sqlite3.Error as e:
@@ -197,7 +201,7 @@ class Database:
             return None
         try:
             cur = conn.cursor()
-            cur.execute(sql, (entry_id, content, datetime.datetime.now()))
+            cur.execute(sql, (entry_id, content, _now()))
             note_id = cur.lastrowid
             
             if attachments:
