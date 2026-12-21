@@ -1071,16 +1071,265 @@ dir = {str(self.dirs['exports'])}
         # Get tag ID
         tag = self.peb.db.get_tag_by_name(tag_name)
         self.assertIsNotNone(tag)
-        
+
+        # Verify tag is linked to both entry and note before deletion
+        self.assertEqual(len(self.peb.db.get_entry_tags(entry['data']['id'])), 1)
+        self.assertEqual(len(self.peb.db.get_note_tags(note['data']['id'])), 1)
+
         # Delete tag
         self.peb.db.delete_tag(tag[0])
-        
+
         # Verify relationships are removed
         entry_tags = self.peb.db.get_entry_tags(entry['data']['id'])
         note_tags = self.peb.db.get_note_tags(note['data']['id'])
-        
+
         self.assertEqual(len(entry_tags), 0)
         self.assertEqual(len(note_tags), 0)
+
+    def test_idempotent_tag_creation(self):
+        """Test idempotent tag creation and link handling"""
+        # Direct DB create_tag returns same ID on repeated/padded calls
+        tag_id1 = self.peb.db.create_tag("alpha")
+        tag_id2 = self.peb.db.create_tag("  alpha  ")
+        self.assertIsNotNone(tag_id1)
+        self.assertEqual(tag_id1, tag_id2)
+
+        # Empty / whitespace-only / None names return None
+        self.assertIsNone(self.peb.db.create_tag(""))
+        self.assertIsNone(self.peb.db.create_tag("   "))
+        self.assertIsNone(self.peb.db.create_tag(None))
+
+        # Entry & note creation with overlapping, duplicate, whitespace-padded tags
+        notebook = self.peb.create_notebook(Args(
+            name=f"Test_Notebook_{os.urandom(4).hex()}",
+            description='Test Description'
+        ))
+        entry = self.peb.create_entry(Args(
+            notebook_id=notebook['data']['id'],
+            title='Tagged Entry',
+            content='Entry body',
+            tags="alpha, beta, alpha, "
+        ))
+        self.assertIsNotNone(entry.get('data'))
+
+        note = self.peb.create_note(Args(
+            entry_id=entry['data']['id'],
+            content='Tagged Note',
+            tags=" beta , alpha , gamma "
+        ))
+        self.assertIsNotNone(note.get('data'))
+
+        # Verify no duplicate tags exist
+        all_tags = [t[1] for t in self.peb.db.get_tags()]
+        self.assertEqual(all_tags, ['alpha', 'beta', 'gamma'])
+
+        entry_tag_names = [t[1] for t in self.peb.db.get_entry_tags(entry['data']['id'])]
+        note_tag_names = [t[1] for t in self.peb.db.get_note_tags(note['data']['id'])]
+        self.assertEqual(entry_tag_names, ['alpha', 'beta'])
+        self.assertEqual(note_tag_names, ['alpha', 'beta', 'gamma'])
+
+        # Re-linking existing tags is idempotent
+        self.assertTrue(self.peb.db.add_tag_to_entry(entry['data']['id'], tag_id1))
+        self.assertTrue(self.peb.db.add_tag_to_note(note['data']['id'], tag_id1))
+        self.assertFalse(self.peb.db.add_tag_to_entry(entry['data']['id'], None))
+        self.assertFalse(self.peb.db.add_tag_to_note(note['data']['id'], None))
+
+    def test_merge_tags_by_name_and_mixed(self):
+        """Test merging tags by names and mixed ID/name; refuses existing target"""
+        notebook = self.peb.create_notebook(Args(
+            name=f"Test_Notebook_{os.urandom(4).hex()}",
+            description='Test Description'
+        ))
+        entry = self.peb.create_entry(Args(
+            notebook_id=notebook['data']['id'],
+            title='Merge Entry',
+            content='Merge body',
+            tags="t1, t2"
+        ))
+        note = self.peb.create_note(Args(
+            entry_id=entry['data']['id'],
+            content='Merge note',
+            tags="t2, t3"
+        ))
+
+        # Merge by tag names
+        res1 = self.peb.merge_tags(Args(tags="t1, t2", new_tag="merged12"))
+        self.assertEqual(res1['message'], "Tags merged successfully")
+        self.assertIsNone(res1.get('data'))  # original contract: no payload
+        merged12_id = self.peb.db.get_tag_by_name("merged12")[0]
+        self.assertIsNone(self.peb.db.get_tag_by_name("t1"))
+        self.assertIsNone(self.peb.db.get_tag_by_name("t2"))
+
+        # Verify note tag migrated
+        note_tags = [t[1] for t in self.peb.db.get_note_tags(note['data']['id'])]
+        self.assertEqual(sorted(note_tags), ['merged12', 't3'])
+
+        # Merge using mixed numeric ID + name
+        res2 = self.peb.merge_tags(Args(tags=f"{merged12_id}, t3", new_tag="final"))
+        self.assertEqual(res2['message'], "Tags merged successfully")
+        self.assertEqual(
+            [t[1] for t in self.peb.db.get_entry_tags(entry['data']['id'])],
+            ['final']
+        )
+        self.assertEqual(
+            [t[1] for t in self.peb.db.get_note_tags(note['data']['id'])],
+            ['final']
+        )
+
+        # Merging into an existing tag name is refused and changes nothing
+        self.peb.db.create_tag("extra")
+        res3 = self.peb.merge_tags(Args(tags="final, extra", new_tag="final"))
+        self.assertIn('already exists', res3['message'])
+        self.assertIsNone(res3.get('data'))
+        self.assertIsNotNone(self.peb.db.get_tag_by_name("extra"))
+        self.assertIsNotNone(self.peb.db.get_tag_by_name("final"))
+        self.assertEqual(
+            [t[1] for t in self.peb.db.get_entry_tags(entry['data']['id'])],
+            ['final']
+        )
+        res4 = self.peb.merge_tags(Args(tags="extra", new_tag="extra"))
+        self.assertIn('already exists', res4['message'])
+        self.assertIsNotNone(self.peb.db.get_tag_by_name("extra"))
+
+        # Explicit failure cases
+        missing_name = self.peb.merge_tags(Args(tags="final, nonexistent", new_tag="bad"))
+        self.assertIsNone(missing_name.get('data'))
+        self.assertIn('not found', missing_name['message'])
+
+        missing_id = self.peb.merge_tags(Args(tags="final, 99999", new_tag="bad"))
+        self.assertIsNone(missing_id.get('data'))
+        self.assertIn('not found', missing_id['message'])
+
+        empty_tags = self.peb.merge_tags(Args(tags=" , ", new_tag="bad"))
+        self.assertIsNone(empty_tags.get('data'))
+
+        empty_new = self.peb.merge_tags(Args(tags="final", new_tag="  "))
+        self.assertIsNone(empty_new.get('data'))
+
+    def test_merge_tags_preserves_descriptions(self):
+        """Source tag descriptions must not be lost when merging"""
+        id1 = self.peb.db.create_tag("d1", "first desc")
+        id2 = self.peb.db.create_tag("d2", "second desc")
+        self.peb.db.create_tag("d3")
+        res = self.peb.merge_tags(Args(tags="d1,d2,d3", new_tag="dm"))
+        self.assertEqual(res['message'], "Tags merged successfully")
+        merged = self.peb.db.get_tag_by_name("dm")
+        self.assertEqual(merged[2], "first desc; second desc")
+        self.assertIsNone(self.peb.db.get_tag_by_id(id1))
+        self.assertIsNone(self.peb.db.get_tag_by_id(id2))
+
+    def test_search_with_tag_name_and_id(self):
+        """Test search filtering with tag name, padded name, string/int ID, numeric name, and missing tag"""
+        notebook = self.peb.create_notebook(Args(
+            name=f"Test_Notebook_{os.urandom(4).hex()}",
+            description='Test Description'
+        ))
+        self.peb.create_entry(Args(
+            notebook_id=notebook['data']['id'],
+            title='Alpha Entry',
+            content='SharedTerm alpha',
+            tags="mytag,2025"
+        ))
+        self.peb.create_entry(Args(
+            notebook_id=notebook['data']['id'],
+            title='Beta Entry',
+            content='SharedTerm beta',
+            tags="other"
+        ))
+
+        mytag = self.peb.db.get_tag_by_name("mytag")
+        self.assertIsNotNone(mytag)
+
+        for tag_arg in ("mytag", " mytag ", str(mytag[0]), mytag[0], "2025"):
+            res = self.peb.search(Args(query="SharedTerm", tag=tag_arg))
+            self.assertEqual(len(res['data']), 1, f"Failed for tag={tag_arg!r}")
+            self.assertEqual(res['data'][0]['Title'], 'Alpha Entry')
+
+        missing = self.peb.search(Args(query="SharedTerm", tag="nonexistent_tag"))
+        self.assertEqual(missing['data'], [])
+        self.assertIn('not found', missing['message'])
+
+    def test_no_misplaced_create_tag_on_projeb(self):
+        """Verify dead/misplaced ProjEB.create_tag has been removed"""
+        self.assertFalse(hasattr(self.peb, 'create_tag'))
+
+    def test_legacy_padded_tag_names_are_found(self):
+        """Tags stored with padding before trimming existed must not be duplicated"""
+        conn = self.peb.db.connect()
+        conn.execute("INSERT INTO tags(name, description) VALUES(?, ?)",
+                     (" legacy ", ""))
+        conn.commit()
+        legacy_id = conn.execute(
+            "SELECT id FROM tags WHERE name = ?", (" legacy ",)).fetchone()[0]
+
+        self.assertEqual(self.peb.db.create_tag("legacy"), legacy_id)
+        self.assertEqual(self.peb.db.get_tag_by_name("legacy")[0], legacy_id)
+        self.assertEqual(len(self.peb.db.get_tags()), 1)
+        # Merging into a name held by a legacy padded tag is still refused
+        self.peb.db.create_tag("other")
+        res = self.peb.merge_tags(Args(tags="other", new_tag="legacy"))
+        self.assertIn('already exists', res['message'])
+
+    def test_numeric_name_id_ambiguity_warns_and_prefers_id(self):
+        """A numeric token matching an ID and another tag's name uses the ID and warns"""
+        import contextlib
+        import io
+        first_id = self.peb.db.create_tag("first")
+        numeric_named_id = self.peb.db.create_tag(str(first_id))
+        self.assertNotEqual(first_id, numeric_named_id)
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            resolved = self.peb._resolve_tag_id(str(first_id))
+        self.assertEqual(resolved, first_id)
+        self.assertIn('Warning', err.getvalue())
+
+        # Unambiguous tokens produce no warning
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.peb._resolve_tag_id("first"), first_id)
+        self.assertEqual(err.getvalue(), '')
+
+    def test_tag_link_requires_existing_owner_and_tag(self):
+        """add_tag_to_* must not create orphan rows or report false success"""
+        tag_id = self.peb.db.create_tag("real")
+        self.assertFalse(self.peb.db.add_tag_to_entry(9999, tag_id))
+        self.assertFalse(self.peb.db.add_tag_to_note(9999, tag_id))
+
+        notebook = self.peb.create_notebook(Args(
+            name=f"Test_Notebook_{os.urandom(4).hex()}", description='d'))
+        entry = self.peb.create_entry(Args(
+            notebook_id=notebook['data']['id'], title='E', content='c'))
+        self.assertFalse(
+            self.peb.db.add_tag_to_entry(entry['data']['id'], 9999))
+        self.assertTrue(
+            self.peb.db.add_tag_to_entry(entry['data']['id'], tag_id))
+        self.assertTrue(  # re-link is a successful no-op
+            self.peb.db.add_tag_to_entry(entry['data']['id'], tag_id))
+
+        conn = self.peb.db.connect()
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM entry_tags").fetchone()[0], 1)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM note_tags").fetchone()[0], 0)
+
+    def test_tag_link_failure_is_reported_not_silent(self):
+        """Entry/note are kept but a failed tag link is reported in the message"""
+        from unittest import mock
+        notebook = self.peb.create_notebook(Args(
+            name=f"Test_Notebook_{os.urandom(4).hex()}", description='d'))
+        with mock.patch.object(self.peb.db, 'create_tag', return_value=None):
+            entry = self.peb.create_entry(Args(
+                notebook_id=notebook['data']['id'], title='E', content='c',
+                tags='alpha,beta'))
+            self.assertIsNotNone(entry.get('data'))  # entry preserved
+            self.assertIn('failed to link tag(s): alpha, beta',
+                          entry['message'])
+
+            note = self.peb.create_note(Args(
+                entry_id=entry['data']['id'], content='n', tags='alpha'))
+            self.assertIsNotNone(note.get('data'))
+            self.assertIn('failed to link tag(s): alpha', note['message'])
 
     def test_search_edge_cases(self):
         """Test search functionality edge cases"""

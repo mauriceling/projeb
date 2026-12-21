@@ -91,6 +91,47 @@ class ProjEB:
             })
         return self._output("Notebooks:", formatted_notebooks)
 
+    def _resolve_tag_id(self, tag_identifier):
+        """Resolve a tag ID or tag name to an existing integer tag ID."""
+        if tag_identifier is None or isinstance(tag_identifier, bool):
+            return None
+        if isinstance(tag_identifier, int):
+            tag = self.db.get_tag_by_id(tag_identifier)
+            return tag[0] if tag else None
+        token = str(tag_identifier).strip()
+        if not token:
+            return None
+        try:
+            numeric_id = int(token)
+        except ValueError:
+            numeric_id = None
+        tag = self.db.get_tag_by_name(token)
+        by_name_id = tag[0] if tag else None
+        if numeric_id is not None:
+            tag = self.db.get_tag_by_id(numeric_id)
+            if tag:
+                # Numeric tokens keep meaning "ID" (backward compatible).
+                if by_name_id is not None and by_name_id != tag[0]:
+                    sys.stderr.write(
+                        f"Warning: '{token}' matches tag ID {tag[0]} and a "
+                        f"different tag named '{token}' (ID {by_name_id}); "
+                        "using the ID.\n"
+                    )
+                return tag[0]
+        return by_name_id
+
+    def _link_tags(self, tags_csv, owner_id, add_link):
+        """Create/link comma-separated tags; return names that failed."""
+        failed = []
+        for raw_tag in tags_csv.split(','):
+            tag_name = raw_tag.strip()
+            if not tag_name:
+                continue
+            tag_id = self.db.create_tag(tag_name)
+            if not tag_id or not add_link(owner_id, tag_id):
+                failed.append(tag_name)
+        return failed
+
     def create_entry(self, args):
         """Create a new entry in a notebook"""
         notebook_id = None
@@ -129,40 +170,78 @@ class ProjEB:
             attachments
         )
         
+        failed_tags = []
         if entry_id and args.tags:
-            for tag_name in args.tags.split(','):
-                tag_id = self.db.create_tag(tag_name)
-                if tag_id:
-                    self.db.add_tag_to_entry(entry_id, tag_id)
+            failed_tags = self._link_tags(
+                args.tags, entry_id, self.db.add_tag_to_entry)
         
         data = {'id': entry_id} if entry_id else None
+        if entry_id and failed_tags:
+            # Entry is kept (append-only); report the tags that were not linked
+            return self._output(
+                "Entry created, but failed to link tag(s): "
+                + ', '.join(failed_tags),
+                data
+            )
         return self._output(
             "Entry created successfully" if entry_id else "Failed to create entry",
             data
         )
 
     def merge_tags(self, args):
-        """Merge multiple tags into one"""
-        try:
-            tag_ids = [int(tid.strip()) for tid in args.tags.split(',')]
-            result = self.db.merge_tags(tag_ids, args.new_tag)
+        """Merge multiple tags (specified by IDs or names) into one"""
+        if not args.tags:
+            return self._output("Failed to merge tags: No tags specified", None)
+        if not args.new_tag or not str(args.new_tag).strip():
+            return self._output("Failed to merge tags: New tag name cannot be empty", None)
+
+        tokens = [t.strip() for t in str(args.tags).split(',') if t.strip()]
+        if not tokens:
+            return self._output("Failed to merge tags: No tags specified", None)
+
+        tag_ids = []
+        missing = []
+        for token in tokens:
+            resolved_id = self._resolve_tag_id(token)
+            if resolved_id is None:
+                missing.append(token)
+            elif resolved_id not in tag_ids:
+                tag_ids.append(resolved_id)
+
+        if missing:
             return self._output(
-                "Tags merged successfully" if result else "Failed to merge tags"
+                f"Failed to merge tags: Invalid tag IDs - not found: {', '.join(missing)}"
             )
-        except ValueError as e:
-            return self._output(f"Failed to merge tags: Invalid tag IDs - {str(e)}")
+
+        new_name = str(args.new_tag).strip()
+        if self.db.get_tag_by_name(new_name):
+            return self._output(
+                f"Failed to merge tags: Tag '{new_name}' already exists"
+            )
+
+        # Keep the original return contract: no 'data' payload on merge
+        result = self.db.merge_tags(tag_ids, new_name)
+        return self._output(
+            "Tags merged successfully" if result else "Failed to merge tags"
+        )
 
     def create_note(self, args):
         """Create a new note for an entry"""
         attachments = args.attachments.split(',') if args.attachments else None
         note_id = self.db.create_note(args.entry_id, args.content, attachments)
         
+        failed_tags = []
         if note_id and args.tags:
-            for tag_name in args.tags.split(','):
-                tag_id = self.db.create_tag(tag_name)
-                self.db.add_tag_to_note(note_id, tag_id)
+            failed_tags = self._link_tags(
+                args.tags, note_id, self.db.add_tag_to_note)
         
         data = {'id': note_id} if note_id else None
+        if note_id and failed_tags:
+            return self._output(
+                "Note created, but failed to link tag(s): "
+                + ', '.join(failed_tags),
+                data
+            )
         return self._output(
             "Note created successfully" if note_id else "Failed to create note",
             data
@@ -182,7 +261,12 @@ class ProjEB:
 
     def search(self, args):
         """Search entries and notes"""
-        results = self.db.search(args.query, args.tag)
+        tag_id = None
+        if args.tag is not None and str(args.tag).strip() != '':
+            tag_id = self._resolve_tag_id(args.tag)
+            if tag_id is None:
+                return self._output(f"Search results (tag not found: {args.tag}):", [])
+        results = self.db.search(args.query, tag_id)
         formatted_results = []
         for result in results:
             formatted_results.append({
@@ -358,29 +442,6 @@ class ProjEB:
             })
         return self._output("Tags:", formatted_tags)
 
-    def create_tag(self, name, description=""):
-        """Create a new tag or get existing one."""
-        # First try to get existing tag
-        sql_get = """SELECT id FROM tags WHERE name = ?"""
-        
-        conn = self.connect()
-        try:
-            cur = conn.cursor()
-            cur.execute(sql_get, (name,))
-            existing = cur.fetchone()
-            if existing:
-                return existing[0]
-                
-            # Tag doesn't exist, create it
-            sql_create = """INSERT INTO tags(name, description)
-                           VALUES(?, ?)"""
-            cur.execute(sql_create, (name, description))
-            conn.commit()
-            return cur.lastrowid
-        except sqlite3.Error as e:
-            print(f"Error creating tag: {e}")
-            return None
-
 def main():
     parser = argparse.ArgumentParser(description='ProjEB - Project Electronic Book')
     parser.add_argument('--api', action='store_true', help='Run in API mode')
@@ -405,7 +466,7 @@ def main():
     # Tag commands
     subparsers.add_parser('list-tags', help='List all tags')
     tag_merge = subparsers.add_parser('merge-tags', help='Merge multiple tags')
-    tag_merge.add_argument('--tags', required=True, help='Comma-separated list of tag IDs to merge')
+    tag_merge.add_argument('--tags', required=True, help='Comma-separated list of tag IDs or names to merge')
     tag_merge.add_argument('--new-tag', required=True, help='Name for the merged tag')
 
     # Note management
@@ -421,7 +482,7 @@ def main():
     # Search
     search_parser = subparsers.add_parser('search', help='Search entries and notes')
     search_parser.add_argument('--query', required=True, help='Search query')
-    search_parser.add_argument('--tag', help='Filter by tag')
+    search_parser.add_argument('--tag', help='Filter by tag name or ID')
 
     # Export/Import
     export_parser = subparsers.add_parser('export', help='Export data')
