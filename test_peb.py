@@ -1,315 +1,24 @@
-import argparse
-import sys
-import os
-import configparser
-from pathlib import Path
-from database import Database
-from datetime import datetime
-from tabulate import tabulate
-import json
-import shutil
-import zipfile
-
-class ProjEB:
-    def __init__(self, api_mode=False):
-        self.api_mode = api_mode
-        self.config = self._load_config()
-        self.db = Database(self.config['database']['file'])
-        self._ensure_directories()
-        self.tag = None
-
-    def _load_config(self):
-        """Load configuration from ini file"""
-        config = configparser.ConfigParser()
-        config_file = os.environ.get('PROJEB_CONFIG', 'configuration.ini')
-        config.read(config_file)
-        return config
-
-    def _ensure_directories(self):
-        """Ensure required directories exist"""
-        dirs = [
-            self.config['attachments']['dir'],
-            self.config['backup']['dir'],
-            self.config['export']['dir']
-        ]
-        for dir_path in dirs:
-            Path(dir_path).mkdir(parents=True, exist_ok=True)
-
-    def _output(self, message, data=None):
-        """Handle output based on mode"""
-        if self.api_mode:
-            return {"message": message, "data": data}
-        else:
-            if data:
-                if isinstance(data, list):
-                    print(tabulate(data, headers='keys', tablefmt='grid'))
-                else:
-                    print(data)
-            print(message)
-
-    def create_notebook(self, args):
-        """Create a new notebook"""
-        notebook_id = self.db.create_notebook(args.name, args.description)
-        data = {'id': notebook_id} if notebook_id else None
-        return self._output(
-            "Notebook created successfully" if notebook_id else "Failed to create notebook",
-            data
-        )
-
-    def list_notebooks(self, args):
-        """List all notebooks"""
-        notebooks = self.db.get_notebooks()
-        formatted_notebooks = []
-        for nb in notebooks:
-            formatted_notebooks.append({
-                'ID': nb[0],
-                'Name': nb[1],
-                'Description': nb[2],
-                'Created': nb[3],
-                'Status': nb[4]
-            })
-        return self._output("Notebooks:", formatted_notebooks)
-
-    def create_entry(self, args):
-        """Create a new entry in a notebook"""
-        attachments = args.attachments.split(',') if args.attachments else None
-        entry_id = self.db.create_entry(
-            args.notebook_id,
-            args.title,
-            args.content,
-            attachments
-        )
-        if entry_id and args.tags:
-            for tag_name in args.tags.split(','):
-                tag_id = self.db.create_tag(tag_name)
-                self.db.add_tag_to_entry(entry_id, tag_id)
-        
-        data = {'id': entry_id} if entry_id else None
-        return self._output(
-            "Entry created successfully" if entry_id else "Failed to create entry",
-            data
-        )
-
-    def merge_tags(self, args):
-        """Merge multiple tags into one"""
-        try:
-            tag_ids = [int(tid.strip()) for tid in args.tags.split(',')]
-            result = self.db.merge_tags(tag_ids, args.new_tag)
-            return self._output(
-                "Tags merged successfully" if result else "Failed to merge tags"
-            )
-        except ValueError as e:
-            return self._output(f"Failed to merge tags: Invalid tag IDs - {str(e)}")
-
-    def create_note(self, args):
-        """Create a new note for an entry"""
-        attachments = args.attachments.split(',') if args.attachments else None
-        note_id = self.db.create_note(args.entry_id, args.content, attachments)
-        if note_id and args.tags:
-            for tag_name in args.tags.split(','):
-                tag_id = self.db.create_tag(tag_name)
-                self.db.add_tag_to_note(note_id, tag_id)
-        
-        data = {'id': note_id} if note_id else None
-        return self._output(
-            "Note created successfully" if note_id else "Failed to create note",
-            data
-        )
-
-    def list_notes(self, args):
-        """List notes for an entry"""
-        notes = self.db.get_notes(args.entry_id)
-        formatted_notes = []
-        for note in notes:
-            formatted_notes.append({
-                'ID': note[0],
-                'Content': note[1],
-                'Created': note[2]
-            })
-        return self._output("Notes:", formatted_notes)
-
-    def search(self, args):
-        """Search entries and notes"""
-        results = self.db.search(args.query, args.tag)
-        formatted_results = []
-        for result in results:
-            formatted_results.append({
-                'ID': result[0],
-                'Title': result[1],
-                'Content': result[2],
-                'Created': result[3]
-            })
-        return self._output("Search results:", formatted_results)
-
-    def export_data(self, args):
-        """Export data to JSON format"""
-        export_data = {
-            'notebooks': self.db.get_notebooks(),
-            'entries': self.db.get_entries(),
-            'notes': [],
-            'tags': self.db.get_tags()
-        }
-        
-        export_path = Path(self.config['export']['dir']) / f"export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        with open(export_path, 'w') as f:
-            json.dump(export_data, f, indent=2, default=str)
-            
-        return self._output(f"Data exported to {export_path}")
-
-    def import_data(self, args):
-        """Import data from JSON file"""
-        try:
-            with open(args.file, 'r') as f:
-                import_data = json.load(f)
-            
-            for notebook in import_data.get('notebooks', []):
-                self.db.create_notebook(notebook[1], notebook[2])
-            # Import other data...
-            
-            return self._output("Data imported successfully")
-        except Exception as e:
-            return self._output(f"Import failed: {str(e)}")
-
-    def backup(self, args):
-        """Create a backup of the entire ELN"""
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        backup_dir = Path(self.config['backup']['dir'])
-        backup_path = backup_dir / f"backup_{timestamp}.zip"
-        
-        with zipfile.ZipFile(backup_path, 'w') as backup_zip:
-            # Backup database
-            backup_zip.write(self.config['database']['file'])
-            
-            # Backup attachments
-            attachments_dir = Path(self.config['attachments']['dir'])
-            for file_path in attachments_dir.rglob('*'):
-                if file_path.is_file():
-                    backup_zip.write(file_path, file_path.relative_to(attachments_dir))
-        
-        return self._output(f"Backup created at {backup_path}")
-
-    def restore(self, args):
-        """Restore ELN from backup"""
-        try:
-            with zipfile.ZipFile(args.backup_file, 'r') as backup_zip:
-                # Close current database connection
-                self.db.close()
-                
-                # Restore database
-                backup_zip.extract(Path(self.config['database']['file']).name)
-                
-                # Restore attachments
-                attachments_dir = Path(self.config['attachments']['dir'])
-                for file_info in backup_zip.filelist:
-                    if not file_info.filename.endswith('.db'):
-                        backup_zip.extract(file_info, attachments_dir)
-                
-                # Reconnect to database
-                self.db = Database(self.config['database']['file'])
-                
-            return self._output("Restore completed successfully")
-        except Exception as e:
-            return self._output(f"Restore failed: {str(e)}")
-
-def main():
-    parser = argparse.ArgumentParser(description='ProjEB - Project Electronic Book')
-    parser.add_argument('--api', action='store_true', help='Run in API mode')
-    subparsers = parser.add_subparsers(dest='command', help='Commands')
-
-    # Notebook commands
-    notebook_create = subparsers.add_parser('create-notebook', help='Create a new notebook')
-    notebook_create.add_argument('--name', required=True, help='Notebook name')
-    notebook_create.add_argument('--description', help='Notebook description')
-
-    subparsers.add_parser('list-notebooks', help='List all notebooks')
-
-    # Entry commands
-    entry_create = subparsers.add_parser('create-entry', help='Create a new entry')
-    entry_create.add_argument('--notebook-id', required=True, type=int, help='Notebook ID')
-    entry_create.add_argument('--title', required=True, help='Entry title')
-    entry_create.add_argument('--content', help='Entry content')
-    entry_create.add_argument('--attachments', help='Comma-separated list of attachment paths')
-    entry_create.add_argument('--tags', help='Comma-separated list of tags')
-
-    # Tag commands
-    tag_merge = subparsers.add_parser('merge-tags', help='Merge multiple tags')
-    tag_merge.add_argument('--tags', required=True, help='Comma-separated list of tag IDs to merge')
-    tag_merge.add_argument('--new-tag', required=True, help='Name for the merged tag')
-
-    # Note management
-    note_create = subparsers.add_parser('create-note', help='Create a new note')
-    note_create.add_argument('--entry-id', required=True, type=int, help='Entry ID')
-    note_create.add_argument('--content', required=True, help='Note content')
-    note_create.add_argument('--attachments', help='Comma-separated list of attachment paths')
-    note_create.add_argument('--tags', help='Comma-separated list of tags')
-
-    note_list = subparsers.add_parser('list-notes', help='List notes for an entry')
-    note_list.add_argument('--entry-id', required=True, type=int, help='Entry ID')
-
-    # Search
-    search_parser = subparsers.add_parser('search', help='Search entries and notes')
-    search_parser.add_argument('--query', required=True, help='Search query')
-    search_parser.add_argument('--tag', help='Filter by tag')
-
-    # Export/Import
-    export_parser = subparsers.add_parser('export', help='Export data')
-    import_parser = subparsers.add_parser('import', help='Import data')
-    import_parser.add_argument('--file', required=True, help='Import file path')
-
-    # Backup/Restore
-    backup_parser = subparsers.add_parser('backup', help='Create backup')
-    restore_parser = subparsers.add_parser('restore', help='Restore from backup')
-    restore_parser.add_argument('--backup-file', required=True, help='Backup file path')
-
-    # Parse arguments
-    args = parser.parse_args()
-
-    # Initialize ProjEB
-    peb = ProjEB(api_mode=args.api)
-
-    # Execute command
-    if args.command == 'create-notebook':
-        result = peb.create_notebook(args)
-    elif args.command == 'list-notebooks':
-        result = peb.list_notebooks(args)
-    elif args.command == 'create-entry':
-        result = peb.create_entry(args)
-    elif args.command == 'merge-tags':
-        result = peb.merge_tags(args)
-    elif args.command == 'create-note':
-        result = peb.create_note(args)
-    elif args.command == 'list-notes':
-        result = peb.list_notes(args)
-    elif args.command == 'search':
-        result = peb.search(args)
-    elif args.command == 'export':
-        result = peb.export_data(args)
-    elif args.command == 'import':
-        result = peb.import_data(args)
-    elif args.command == 'backup':
-        result = peb.backup(args)
-    elif args.command == 'restore':
-        result = peb.restore(args)
-    else:
-        parser.print_help()
-        sys.exit(1)
-
-    # Return result if in API mode
-    if args.api:
-        sys.exit(0 if result.get('data') is not None else 1)
-
-if __name__ == '__main__':
-    main()
-
 import unittest
 import os
 import json
 import sqlite3
 import tempfile
 import shutil
+from datetime import datetime
 from pathlib import Path
 from database import Database
 from peb import ProjEB
+
+TS_FORMATS = ('%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d %H:%M:%S')
+
+def _parse_ts(ts):
+    """Parse a stored timestamp (Python 3.6 safe); microseconds may be absent."""
+    for fmt in TS_FORMATS:
+        try:
+            return datetime.strptime(ts, fmt)
+        except ValueError:
+            continue
+    raise AssertionError("Unexpected timestamp format: %r" % (ts,))
 
 class Args:
     """Mock class for command line arguments"""
@@ -350,7 +59,7 @@ class TestProjEB(unittest.TestCase):
         # Clear existing database
         if self.db_file.exists():
             try:
-                if hasattr(self, 'peb'):
+                if getattr(self, 'peb', None) and getattr(self.peb, 'db', None):
                     self.peb.db.close()
                 os.remove(self.db_file)
             except (PermissionError, OSError):
@@ -393,8 +102,9 @@ dir = {str(self.dirs['exports'].absolute())}
         """Clean up after each test"""
         try:
             # Close database connection
-            if hasattr(self, 'peb'):
-                self.peb.db.close()
+            if getattr(self, 'peb', None):
+                if getattr(self.peb, 'db', None):
+                    self.peb.db.close()
                 self.peb = None
             
             # Remove test database
@@ -1229,59 +939,51 @@ dir = {str(self.dirs['exports'])}
         with self.assertRaises((PermissionError, OSError)):
             test_file.write_text('test')
 
-def make_readonly(path):
-    """Make a directory read-only in a cross-platform way"""
-    if os.name == 'nt':  # Windows
-        os.system(f'attrib +R "{path}"')
-    else:
-        os.chmod(path, 0o444)
-
-def make_writable(path):
-    """Make a directory writable in a cross-platform way"""
-    if os.name == 'nt':  # Windows
-        os.system(f'attrib -R "{path}"')
-    else:
-        os.chmod(path, 0o777)
-
-def test_database_operations_errors(self):
-    """Test database operations error handling"""
-    # Test invalid SQL
-    with self.assertRaises(sqlite3.Error):
-        self.peb.db.conn.execute("INVALID SQL")
-    
-    # Test duplicate constraint violations
-    notebook = self.peb.create_notebook(Args(
-        name="Test_Notebook",
-        description="Test"
-    ))
-    self.assertIsNotNone(notebook.get('data'))
-    
-    # Try creating same notebook again
-    duplicate = self.peb.create_notebook(Args(
-        name="Test_Notebook",
-        description="Test"
-    ))
-    self.assertIsNone(duplicate.get('data'))
-    
-    # Test invalid foreign key
-    invalid_entry = self.peb.create_entry(Args(
-        notebook_id=999999,
-        title="Test Entry",
-        content="Test"
-    ))
-    self.assertIsNone(invalid_entry.get('data'))
+    def test_database_operations_errors(self):
+        """Test database operations error handling"""
+        # Test invalid SQL
+        with self.assertRaises(sqlite3.Error):
+            self.peb.db.conn.execute("INVALID SQL")
+        
+        # Test duplicate constraint violations
+        notebook = self.peb.create_notebook(Args(
+            name="Test_Notebook",
+            description="Test"
+        ))
+        self.assertIsNotNone(notebook.get('data'))
+        
+        # Try creating same notebook again
+        duplicate = self.peb.create_notebook(Args(
+            name="Test_Notebook",
+            description="Test"
+        ))
+        self.assertIsNone(duplicate.get('data'))
+        
+        # Test invalid foreign key
+        invalid_entry = self.peb.create_entry(Args(
+            notebook_id=999999,
+            title="Test Entry",
+            content="Test"
+        ))
+        self.assertIsNone(invalid_entry.get('data'))
 
     def test_import_export_errors(self):
         """Test import/export error handling"""
-        # Test export with invalid directory permissions
-        export_dir = self.dirs['exports']
-        os.chmod(export_dir, 0o444)  # Read-only
+        # Test export with read-only directory (only assert when OS enforces read-only)
+        readonly_dir = self.dirs['exports'] / 'readonly_err'
+        readonly_dir.mkdir(exist_ok=True)
+        old_export_dir = self.peb.config['export']['dir']
+        os.chmod(readonly_dir, 0o444)  # Read-only
         
         try:
-            result = self.peb.export_data(Args())
-            self.assertIn('failed', result['message'].lower())
+            self.peb.config['export']['dir'] = str(readonly_dir)
+            if not os.access(readonly_dir, os.W_OK):
+                result = self.peb.export_data(Args())
+                self.assertIn('failed', result['message'].lower())
         finally:
-            os.chmod(export_dir, 0o777)  # Restore permissions
+            self.peb.config['export']['dir'] = old_export_dir
+            os.chmod(readonly_dir, 0o777)  # Restore permissions
+            shutil.rmtree(readonly_dir, ignore_errors=True)
         
         # Test import with invalid JSON
         invalid_json = self.dirs['exports'] / 'invalid.json'
@@ -1345,6 +1047,73 @@ def test_database_operations_errors(self):
             content='Test Content'
             # ... other args as needed
         ))
+
+    def test_iso_timestamp_format(self):
+        """Test that timestamps are stored as ISO-8601 strings."""
+        notebook = self.peb.create_notebook(Args(
+            name="Timestamp_Notebook",
+            description="Testing ISO timestamps"
+        ))
+        self.assertIsNotNone(notebook.get('data'))
+        notebook_id = notebook['data']['id']
+
+        attachment_file = self.dirs['attachments'] / 'ts_attachment.txt'
+        attachment_file.write_text('timestamp test content')
+
+        entry = self.peb.create_entry(Args(
+            notebook_id=notebook_id,
+            title="Timestamp Entry",
+            content="Entry content",
+            attachments=str(attachment_file)
+        ))
+        self.assertIsNotNone(entry.get('data'))
+        entry_id = entry['data']['id']
+
+        note = self.peb.create_note(Args(
+            entry_id=entry_id,
+            content="Note content"
+        ))
+        self.assertIsNotNone(note.get('data'))
+
+        notebooks = [nb for nb in self.peb.db.get_notebooks() if nb[0] == notebook_id]
+        entries = [e for e in self.peb.db.get_entries(notebook_id=notebook_id) if e[0] == entry_id]
+        attachments = self.peb.db.get_attachments(entry_id=entry_id)
+        notes = self.peb.db.get_notes(entry_id)
+
+        self.assertEqual(len(notebooks), 1)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(len(notes), 1)
+
+        timestamps = [
+            notebooks[0][3],
+            entries[0][4],
+            attachments[0][5],
+            notes[0][3],
+        ]
+        for ts in timestamps:
+            self.assertIsInstance(ts, str)
+            self.assertIsInstance(_parse_ts(ts), datetime)
+
+    def test_teardown_handles_none_peb(self):
+        """Test that tearDown safely handles self.peb being None."""
+        self.peb.db.close()
+        self.peb = None
+        self.assertIsNone(self.peb)
+
+def make_readonly(path):
+    """Make a directory read-only in a cross-platform way"""
+    if os.name == 'nt':  # Windows
+        os.system(f'attrib +R "{path}"')
+    else:
+        os.chmod(path, 0o444)
+
+def make_writable(path):
+    """Make a directory writable in a cross-platform way"""
+    if os.name == 'nt':  # Windows
+        os.system(f'attrib -R "{path}"')
+    else:
+        os.chmod(path, 0o777)
 
 if __name__ == '__main__':
     unittest.main()
