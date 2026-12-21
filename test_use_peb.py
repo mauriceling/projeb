@@ -331,5 +331,43 @@ dir = {str(self.dirs['exports'].absolute())}
                         f"Import failed: {import_result.stderr}")
         self.assertIn("Data imported successfully", import_result.stdout)
 
+    def test_tag_name_resolution_and_idempotency(self):
+        """Test idempotent tag creation and name resolution in CLI mode"""
+        self.run_batch_command(
+            'create-notebook --name TestNotebook --description TestDescription'
+        )
+        entry_result = self.run_batch_command(
+            'create-entry --notebook-id 1 --title TaggedEntry --content UniqueTagBody --tags alpha,beta'
+        )
+        self.assertEqual(entry_result.returncode, 0, entry_result.stderr)
+        self.assertNotIn("UNIQUE constraint failed", entry_result.stdout)
+
+        note_result = self.run_batch_command(
+            'create-note --entry-id 1 --content NoteBody --tags beta,gamma'
+        )
+        self.assertEqual(note_result.returncode, 0, note_result.stderr)
+        self.assertNotIn("UNIQUE constraint failed", note_result.stdout)
+
+        search_by_name = self.run_batch_command('search --query UniqueTagBody --tag beta')
+        self.assertEqual(search_by_name.returncode, 0, search_by_name.stderr)
+        self.assertIn("UniqueTagBody", search_by_name.stdout)
+
+        search_by_id = self.run_batch_command('search --query UniqueTagBody --tag 2')
+        self.assertEqual(search_by_id.returncode, 0, search_by_id.stderr)
+        self.assertIn("UniqueTagBody", search_by_id.stdout)
+
+        merge_result = self.run_batch_command(
+            'merge-tags --tags alpha,beta --new-tag merged_ab'
+        )
+        self.assertEqual(merge_result.returncode, 0, merge_result.stderr)
+        self.assertIn("Tags merged successfully", merge_result.stdout)
+
+        final_list = self.run_batch_command('list-tags')
+        self.assertEqual(final_list.returncode, 0, final_list.stderr)
+        self.assertIn("merged_ab", final_list.stdout)
+        self.assertIn("gamma", final_list.stdout)
+        self.assertNotIn("alpha", final_list.stdout)
+        self.assertNotIn("beta", final_list.stdout)
+
 if __name__ == '__main__':
     unittest.main()

@@ -216,59 +216,82 @@ class Database:
             print(f"Error creating note: {e}")
             return None
 
+    # Matches the exact stored name first, then legacy names stored with
+    # leading/trailing whitespace (written before names were trimmed).
+    _TAG_BY_NAME_SQL = """SELECT {cols} FROM tags
+                          WHERE name = ? OR TRIM(name) = ?
+                          ORDER BY (name = ?) DESC, id LIMIT 1"""
+
     def create_tag(self, name, description=""):
-        """Create a new tag."""
-        sql = """INSERT INTO tags(name, description)
-                 VALUES(?, ?)"""
+        """Create a new tag or return the existing tag ID if it already exists."""
+        if name is None:
+            return None
+        normalized_name = name.strip()
+        if not normalized_name:
+            return None
+        sql_get = self._TAG_BY_NAME_SQL.format(cols="id")
+        params = (normalized_name,) * 3
+        sql_insert = """INSERT OR IGNORE INTO tags(name, description)
+                        VALUES(?, ?)"""
         conn = self.connect()
         if conn is None:
             return None
         try:
             cur = conn.cursor()
-            cur.execute(sql, (name, description))
+            cur.execute(sql_get, params)
+            existing = cur.fetchone()
+            if existing:
+                return existing[0]
+            # OR IGNORE + re-select tolerates a concurrent writer
+            cur.execute(sql_insert, (normalized_name, description))
             conn.commit()
-            return cur.lastrowid
+            cur.execute(sql_get, params)
+            created = cur.fetchone()
+            return created[0] if created else None
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
             print(f"Error creating tag: {e}")
             return None
 
-    def add_tag_to_entry(self, entry_id, tag_id):
-        """Add a tag to an entry."""
-        sql = """INSERT INTO entry_tags(entry_id, tag_id)
-                 VALUES(?, ?)"""
+    def _add_link(self, table, owner_col, owner_table, owner_id, tag_id):
+        """Link a tag to an entry/note; True only if the link exists after.
+
+        Returns False if the owner or tag does not exist (no orphan rows).
+        Re-linking an existing link is a successful no-op.
+        """
+        if owner_id is None or tag_id is None:
+            return False
+        sql_insert = ("INSERT OR IGNORE INTO {t}({o}, tag_id) "
+                      "SELECT x.id, g.id FROM {ot} x, tags g "
+                      "WHERE x.id = ? AND g.id = ?").format(
+                          t=table, o=owner_col, ot=owner_table)
+        sql_check = "SELECT 1 FROM {t} WHERE {o} = ? AND tag_id = ?".format(
+            t=table, o=owner_col)
         conn = self.connect()
         if conn is None:
             return False
         try:
             cur = conn.cursor()
-            cur.execute(sql, (entry_id, tag_id))
+            cur.execute(sql_insert, (owner_id, tag_id))
             conn.commit()
-            return True
+            cur.execute(sql_check, (owner_id, tag_id))
+            return cur.fetchone() is not None
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error adding tag to entry: {e}")
+            print(f"Error adding tag link: {e}")
             return False
 
+    def add_tag_to_entry(self, entry_id, tag_id):
+        """Add a tag to an entry (idempotent; False if entry/tag missing)."""
+        return self._add_link("entry_tags", "entry_id", "entries",
+                              entry_id, tag_id)
+
     def add_tag_to_note(self, note_id, tag_id):
-        """Add a tag to a note."""
-        sql = """INSERT INTO note_tags(note_id, tag_id)
-                 VALUES(?, ?)"""
-        conn = self.connect()
-        if conn is None:
-            return False
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (note_id, tag_id))
-            conn.commit()
-            return True
-        except sqlite3.Error as e:
-            if conn.in_transaction:
-                conn.rollback()
-            print(f"Error adding tag to note: {e}")
-            return False
+        """Add a tag to a note (idempotent; False if note/tag missing)."""
+        return self._add_link("note_tags", "note_id", "notes",
+                              note_id, tag_id)
 
     def get_tags(self):
         """Get all tags."""
@@ -402,7 +425,7 @@ class Database:
 
     def search(self, query, tag_id=None):
         """Search entries and notes by content"""
-        if tag_id:
+        if tag_id is not None:
             sql = """SELECT DISTINCT e.id, e.notebook_id, e.title, e.content, e.created_at 
                      FROM entries e
                      LEFT JOIN entry_tags et ON e.id = et.entry_id
@@ -429,40 +452,82 @@ class Database:
             return []
 
     def merge_tags(self, old_tag_ids, new_tag_name):
-        """Merge multiple tags into a new tag."""
+        """Merge multiple tags into a NEW tag.
+
+        Fails (returns None) if any source tag is missing or if a tag named
+        new_tag_name already exists. Source tag descriptions are preserved by
+        concatenating them into the new tag's description.
+        """
+        if not old_tag_ids or new_tag_name is None:
+            return None
+        normalized_new_name = new_tag_name.strip()
+        if not normalized_new_name:
+            return None
+        unique_old_ids = list(dict.fromkeys(old_tag_ids))
+
         conn = self.connect()
         if conn is None:
             return None
         try:
-            # Create new tag
             cur = conn.cursor()
-            cur.execute("INSERT INTO tags (name) VALUES (?)", (new_tag_name,))
+
+            # Verify all source tags exist and collect their descriptions
+            placeholders = ','.join('?' * len(unique_old_ids))
+            cur.execute(
+                "SELECT id, description FROM tags WHERE id IN ({})".format(
+                    placeholders),
+                unique_old_ids
+            )
+            rows = cur.fetchall()
+            if len(rows) != len(unique_old_ids):
+                return None
+
+            # Refuse to merge into an existing tag (backward compatible)
+            cur.execute(self._TAG_BY_NAME_SQL.format(cols="id"),
+                        (normalized_new_name,) * 3)
+            if cur.fetchone():
+                print(f"Error merging tags: tag '{normalized_new_name}' "
+                      "already exists")
+                return None
+
+            # Preserve source descriptions on the new tag
+            descriptions = []
+            for row in rows:
+                if row[1] and row[1] not in descriptions:
+                    descriptions.append(row[1])
+            cur.execute(
+                "INSERT INTO tags (name, description) VALUES (?, ?)",
+                (normalized_new_name, "; ".join(descriptions))
+            )
             new_tag_id = cur.lastrowid
 
             # Update entry tags
             cur.execute("""
-                INSERT INTO entry_tags (entry_id, tag_id)
+                INSERT OR IGNORE INTO entry_tags (entry_id, tag_id)
                 SELECT DISTINCT entry_id, ? 
                 FROM entry_tags 
                 WHERE tag_id IN ({})
-            """.format(','.join('?' * len(old_tag_ids))), 
-            (new_tag_id, *old_tag_ids))
+            """.format(placeholders),
+            (new_tag_id, *unique_old_ids))
 
             # Update note tags
             cur.execute("""
-                INSERT INTO note_tags (note_id, tag_id)
+                INSERT OR IGNORE INTO note_tags (note_id, tag_id)
                 SELECT DISTINCT note_id, ? 
                 FROM note_tags 
                 WHERE tag_id IN ({})
-            """.format(','.join('?' * len(old_tag_ids))), 
-            (new_tag_id, *old_tag_ids))
+            """.format(placeholders),
+            (new_tag_id, *unique_old_ids))
 
-            # Delete old tags
-            cur.execute("""
-                DELETE FROM tags 
-                WHERE id IN ({})
-            """.format(','.join('?' * len(old_tag_ids))), 
-            old_tag_ids)
+            # Delete old tag links and tags (links now live on the new tag)
+            for table, column in (("entry_tags", "tag_id"),
+                                  ("note_tags", "tag_id"),
+                                  ("tags", "id")):
+                cur.execute(
+                    "DELETE FROM {} WHERE {} IN ({})".format(
+                        table, column, placeholders),
+                    unique_old_ids
+                )
 
             conn.commit()
             return new_tag_id
@@ -584,14 +649,35 @@ class Database:
 
     def get_tag_by_name(self, name):
         """Get tag by name."""
-        sql = """SELECT * FROM tags
-                 WHERE name = ?"""
+        if name is None:
+            return None
+        normalized_name = name.strip()
+        if not normalized_name:
+            return None
+        sql = self._TAG_BY_NAME_SQL.format(cols="*")
         conn = self.connect()
         if conn is None:
             return None
         try:
             cur = conn.cursor()
-            cur.execute(sql, (name,))
+            cur.execute(sql, (normalized_name,) * 3)
+            return cur.fetchone()
+        except sqlite3.Error as e:
+            print(f"Error getting tag: {e}")
+            return None
+
+    def get_tag_by_id(self, tag_id):
+        """Get tag by ID."""
+        if tag_id is None:
+            return None
+        sql = """SELECT * FROM tags
+                 WHERE id = ?"""
+        conn = self.connect()
+        if conn is None:
+            return None
+        try:
+            cur = conn.cursor()
+            cur.execute(sql, (tag_id,))
             return cur.fetchone()
         except sqlite3.Error as e:
             print(f"Error getting tag: {e}")
