@@ -1,6 +1,9 @@
 import unittest
 import os
+import re
+import shlex
 import subprocess
+import sys
 import tempfile
 import shutil  # Add this import
 from pathlib import Path
@@ -104,8 +107,9 @@ dir = {str(self.dirs['exports'].absolute())}
             
             result = subprocess.run(
                 cmd_parts,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
                 timeout=10,  # Increased timeout
                 env=env,
                 cwd=os.path.dirname(os.path.abspath(__file__))  # Set working directory
@@ -402,8 +406,9 @@ dir = {str(self.dirs['exports'].absolute())}
                 '--content', 'Body',
                 '--attachments', f" {entry_file} , "
             ],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             timeout=10,
             env=env,
             cwd=os.path.dirname(os.path.abspath(__file__))
@@ -433,8 +438,9 @@ dir = {str(self.dirs['exports'].absolute())}
                 '--content', 'BadNote',
                 '--attachments', str(src_dir / 'does_not_exist.txt')
             ],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             timeout=10,
             env=env,
             cwd=os.path.dirname(os.path.abspath(__file__))
@@ -553,8 +559,9 @@ dir = {str(self.dirs['exports'].absolute())}
         env['PROJEB_CONFIG'] = str(self.config_path)
         bad_res = subprocess.run(
             ['python', 'peb.py', '--api', 'import', '--file', str(bad_json)],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             timeout=10,
             env=env,
             cwd=os.path.dirname(os.path.abspath(__file__))
@@ -574,7 +581,13 @@ dir = {str(self.dirs['exports'].absolute())}
             ['python', 'peb.py', 'init'],
         ):
             res = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=10, env=env, cwd=cwd
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=10,
+                env=env,
+                cwd=cwd
             )
             self.assertEqual(res.returncode, 0, res.stderr)
 
@@ -605,8 +618,9 @@ dir = {str(self.dirs['exports'].absolute())}
                 '--title', 'Blocked',
                 '--content', 'Nope'
             ],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             timeout=10,
             env=env,
             cwd=cwd
@@ -695,8 +709,9 @@ dir = {str(self.dirs['exports'].absolute())}
         ):
             bad_api_res = subprocess.run(
                 bad_api_cmd,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
                 timeout=10,
                 env=env,
                 cwd=cwd
@@ -704,6 +719,277 @@ dir = {str(self.dirs['exports'].absolute())}
             self.assertEqual(
                 bad_api_res.returncode, 1, f"Expected exit 1 for {bad_api_cmd}"
             )
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows batch script test')
+    def test_batch_wrapper_and_demo_modes(self):
+        """Test use_peb.bat wrapper dispatch and demo modes."""
+        repo_dir = Path(__file__).resolve().parent
+        bat_path = str(repo_dir / 'use_peb.bat')
+
+        with tempfile.TemporaryDirectory(prefix='projeb_bat_') as tmp_dir:
+            tmp = Path(tmp_dir)
+            cfg_path = tmp / 'test_bat.ini'
+            cfg_path.write_text(
+                '\n'.join([
+                    '[database]',
+                    f'file = {tmp / "bat_test.db"}',
+                    '[attachments]',
+                    f'dir = {tmp / "attachments"}',
+                    '[backup]',
+                    f'dir = {tmp / "backups"}',
+                    '[export]',
+                    f'dir = {tmp / "exports"}',
+                ]),
+                encoding='utf-8'
+            )
+
+            env = os.environ.copy()
+            env['PROJEB_CONFIG'] = str(cfg_path)
+            env['PATH'] = (
+                str(Path(sys.executable).parent)
+                + os.pathsep
+                + env.get('PATH', '')
+            )
+
+            # 1. Wrapper success mode must not fall through into demo mode
+            wrap_ok = subprocess.run(
+                ['cmd', '/c', bat_path, 'version'],
+                cwd=tmp_dir,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=15
+            )
+            self.assertEqual(wrap_ok.returncode, 0, wrap_ok.stderr)
+            self.assertIn('ProjEB version', wrap_ok.stdout)
+            self.assertNotIn('Testing ProjEB Commands', wrap_ok.stdout)
+
+            # 2. Wrapper --api failure must propagate exit code 1
+            wrap_fail = subprocess.run(
+                [
+                    'cmd', '/c', bat_path, '--api', 'delete-tag',
+                    '--tag', 'missing_tag'
+                ],
+                cwd=tmp_dir,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=15
+            )
+            self.assertEqual(wrap_fail.returncode, 1)
+            self.assertNotIn('Testing ProjEB Commands', wrap_fail.stdout)
+
+            # 3. Demo mode with PROJEB_CONFIG produces export + backup
+            demo_res = subprocess.run(
+                ['cmd', '/c', bat_path],
+                cwd=tmp_dir,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=60
+            )
+            self.assertEqual(demo_res.returncode, 0, demo_res.stderr)
+            self.assertIn('ProjEB test commands completed.', demo_res.stdout)
+            self.assertNotIn('Attachment file not found', demo_res.stdout)
+            self.assertNotIn('unrecognized arguments', demo_res.stderr)
+            self.assertTrue((tmp / 'export_data.json').is_file())
+            self.assertTrue(list((tmp / 'backups').glob('backup_*.zip')))
+            # Created placeholder attachments are cleaned up
+            for stub in ('sample_data.csv', 'results.png', 'observation.jpg'):
+                self.assertFalse((tmp / stub).exists())
+
+        # 4. Demo mode without PROJEB_CONFIG uses %TEMP% and leaves CWD clean
+        with tempfile.TemporaryDirectory(prefix='projeb_clean_') as clean_dir:
+            env_no_cfg = os.environ.copy()
+            env_no_cfg.pop('PROJEB_CONFIG', None)
+            env_no_cfg['PATH'] = (
+                str(Path(sys.executable).parent)
+                + os.pathsep
+                + env_no_cfg.get('PATH', '')
+            )
+            auto_res = subprocess.run(
+                ['cmd', '/c', bat_path],
+                cwd=clean_dir,
+                env=env_no_cfg,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=60
+            )
+            self.assertEqual(auto_res.returncode, 0, auto_res.stderr)
+            self.assertIn('ProjEB test commands completed.', auto_res.stdout)
+            self.assertEqual(list(Path(clean_dir).iterdir()), [])
+
+    def test_docs_and_requirements_alignment(self):
+        """Verify requirements.txt, README.md metadata, and CLI commands."""
+        repo_dir = Path(__file__).resolve().parent
+        peb_py = str(repo_dir / 'peb.py')
+        license_text = (repo_dir / 'LICENSE').read_text(encoding='utf-8')
+        readme_text = (repo_dir / 'README.md').read_text(encoding='utf-8')
+        bat_text = (repo_dir / 'use_peb.bat').read_text(encoding='utf-8')
+        req_text = (repo_dir / 'requirements.txt').read_text(encoding='utf-8')
+        req_lines = [
+            line.strip()
+            for line in req_text.splitlines()
+            if line.strip() and not line.strip().startswith('#')
+        ]
+
+        self.assertIn('GNU GENERAL PUBLIC LICENSE', license_text)
+        self.assertIn('Version 3', license_text)
+        self.assertEqual(
+            req_lines,
+            ['tabulate==0.9.0'],
+            f"requirements.txt must list only ['tabulate==0.9.0'], "
+            f"got {req_lines!r}"
+        )
+
+        self.assertIn('GPL-3.0', readme_text)
+        self.assertNotIn('MIT License', readme_text)
+        self.assertIn('https://github.com/mauriceling/projeb.git', readme_text)
+        self.assertNotIn('yourusername/projeb.git', readme_text)
+        self.assertIn('unittest', readme_text)
+        self.assertNotIn('pytest', readme_text)
+
+        # Extract authoritative subcommands and flags from peb.py --help
+        help_res = subprocess.run(
+            [sys.executable, peb_py, '--help'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=10,
+            cwd=str(repo_dir)
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        subcmd_match = re.search(r'\{([^}]+)\}', help_res.stdout)
+        self.assertIsNotNone(
+            subcmd_match, 'Could not parse subcommands from peb.py --help'
+        )
+        valid_subcmds = {s.strip() for s in subcmd_match.group(1).split(',')}
+        subcmd_flags = {}
+
+        def get_flags(subcmd):
+            if subcmd not in subcmd_flags:
+                sub_help = subprocess.run(
+                    [sys.executable, peb_py, subcmd, '--help'],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    timeout=10,
+                    cwd=str(repo_dir)
+                )
+                self.assertEqual(sub_help.returncode, 0, sub_help.stderr)
+                subcmd_flags[subcmd] = set(
+                    re.findall(r'--[a-z0-9-]+', sub_help.stdout)
+                )
+            return subcmd_flags[subcmd]
+
+        # Collect concrete peb.py commands from README.md fenced code blocks
+        readme_cmds = []
+        in_fence = False
+        for raw_line in readme_text.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith('```'):
+                in_fence = not in_fence
+                continue
+            if in_fence and stripped.startswith('python peb.py '):
+                if '<command>' in stripped:
+                    continue
+                readme_cmds.append(stripped)
+        self.assertGreater(
+            len(readme_cmds), 0, 'No peb.py commands found in README.md'
+        )
+
+        # Collect concrete peb.py commands from use_peb.bat demo section
+        bat_cmds = []
+        for raw_line in bat_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped.startswith('python ') or '%*' in stripped:
+                continue
+            cmd_part = stripped.split('||', 1)[0].strip()
+            cmd_part = cmd_part.replace('"%~dp0peb.py"', 'peb.py')
+            bat_cmds.append(cmd_part)
+        self.assertGreater(
+            len(bat_cmds), 0, 'No demo commands found in use_peb.bat'
+        )
+
+        sources = (('README.md', readme_cmds), ('use_peb.bat', bat_cmds))
+        for source_name, cmd_list in sources:
+            for cmd_line in cmd_list:
+                tokens = shlex.split(cmd_line, posix=True)
+                self.assertGreaterEqual(
+                    len(tokens),
+                    3,
+                    f'Malformed command in {source_name}: {cmd_line}'
+                )
+                args = tokens[2:]
+                if args[0] == '--api':
+                    args = args[1:]
+                subcmd = args[0]
+                self.assertIn(
+                    subcmd,
+                    valid_subcmds,
+                    f'Unknown subcommand {subcmd!r} in {source_name}: '
+                    f'{cmd_line}'
+                )
+                allowed = get_flags(subcmd) | {'--help'}
+                for tok in args[1:]:
+                    if tok.startswith('--'):
+                        self.assertIn(
+                            tok,
+                            allowed,
+                            f'Unsupported flag {tok!r} for {subcmd!r} '
+                            f'in {source_name}: {cmd_line}'
+                        )
+
+        # Execute concrete README.md commands sequentially in a temp dir
+        with tempfile.TemporaryDirectory(prefix='projeb_readme_') as tmp_dir:
+            tmp = Path(tmp_dir)
+            (tmp / 'data.csv').write_text('x,y\n1,2\n', encoding='utf-8')
+            (tmp / 'results.png').write_text('png_stub\n', encoding='utf-8')
+            cfg_path = tmp / 'readme_test.ini'
+            cfg_path.write_text(
+                '\n'.join([
+                    '[database]',
+                    f'file = {tmp / "readme.db"}',
+                    '[attachments]',
+                    f'dir = {tmp / "attachments"}',
+                    '[backup]',
+                    f'dir = {tmp / "backups"}',
+                    '[export]',
+                    f'dir = {tmp / "exports"}',
+                ]),
+                encoding='utf-8'
+            )
+            env = os.environ.copy()
+            env['PROJEB_CONFIG'] = str(cfg_path)
+
+            for cmd_line in readme_cmds:
+                tokens = shlex.split(cmd_line, posix=True)
+                cli_args = tokens[2:]
+                if cli_args[0] == 'restore':
+                    backups = sorted((tmp / 'backups').glob('backup_*.zip'))
+                    self.assertTrue(
+                        backups, 'Expected backup zip before restore example'
+                    )
+                    cli_args = ['restore', '--backup-file', str(backups[-1])]
+                res = subprocess.run(
+                    [sys.executable, peb_py] + cli_args,
+                    cwd=tmp_dir,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    timeout=15
+                )
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f'README command failed ({cmd_line}): '
+                    f'{res.stderr or res.stdout}'
+                )
 
 if __name__ == '__main__':
     unittest.main()

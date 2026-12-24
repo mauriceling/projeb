@@ -422,7 +422,9 @@ class Database:
             except FileExistsError:
                 continue
         if dest is None:
-            raise FileExistsError("Could not allocate unique attachment filename")
+            raise FileExistsError(
+                "Could not allocate unique attachment filename"
+            )
 
         try:
             shutil.copy2(str(src), str(dest))
@@ -433,7 +435,9 @@ class Database:
         sql = """INSERT INTO attachments(original_name, stored_name, entry_id,
                  note_id, created_at) VALUES(?, ?, ?, ?, ?)"""
         try:
-            cur.execute(sql, (src.name, stored_name, entry_id, note_id, _now()))
+            cur.execute(
+                sql, (src.name, stored_name, entry_id, note_id, _now())
+            )
         except sqlite3.Error:
             _safe_unlink(dest)
             raise
@@ -472,7 +476,9 @@ class Database:
 
             if attachments:
                 for attachment in attachments:
-                    dest = self._store_attachment(cur, entry_id, None, attachment)
+                    dest = self._store_attachment(
+                        cur, entry_id, None, attachment
+                    )
                     copied_files.append(dest)
 
             conn.commit()
@@ -482,7 +488,7 @@ class Database:
                 conn.rollback()
             for dest in copied_files:
                 _safe_unlink(dest)
-            print(f"Error creating entry: {e}")
+            sys.stderr.write(f"Error creating entry: {e}\n")
             return None
 
     def add_attachment(self, entry_id, note_id, file_path):
@@ -501,11 +507,11 @@ class Database:
                 conn.rollback()
             if dest is not None:
                 _safe_unlink(dest)
-            print(f"Error adding attachment: {e}")
+            sys.stderr.write(f"Error adding attachment: {e}\n")
             return None
 
     def create_note(self, entry_id, content, attachments=None):
-        """Create a new note for an entry."""
+        """Create a new note for an entry in an active notebook."""
         sql = """INSERT INTO notes(entry_id, content, created_at)
                  VALUES(?, ?, ?)"""
         conn = self.connect()
@@ -514,12 +520,33 @@ class Database:
         copied_files = []
         try:
             cur = conn.cursor()
+            cur.execute(
+                """SELECT n.status FROM entries e
+                   JOIN notebooks n ON e.notebook_id = n.id
+                   WHERE e.id = ?""",
+                (entry_id,)
+            )
+            parent = cur.fetchone()
+            if parent is None:
+                sys.stderr.write(
+                    f"Error creating note: Entry ID {entry_id} not found\n"
+                )
+                return None
+            if parent[0] != 'active':
+                sys.stderr.write(
+                    f"Error creating note: Entry ID {entry_id} belongs to an "
+                    f"{parent[0]} notebook\n"
+                )
+                return None
+
             cur.execute(sql, (entry_id, content, _now()))
             note_id = cur.lastrowid
 
             if attachments:
                 for attachment in attachments:
-                    dest = self._store_attachment(cur, None, note_id, attachment)
+                    dest = self._store_attachment(
+                        cur, None, note_id, attachment
+                    )
                     copied_files.append(dest)
 
             conn.commit()
@@ -529,7 +556,7 @@ class Database:
                 conn.rollback()
             for dest in copied_files:
                 _safe_unlink(dest)
-            print(f"Error creating note: {e}")
+            sys.stderr.write(f"Error creating note: {e}\n")
             return None
 
     # Matches the exact stored name first, then legacy names stored with
@@ -539,7 +566,7 @@ class Database:
                           ORDER BY (name = ?) DESC, id LIMIT 1"""
 
     def create_tag(self, name, description=""):
-        """Create a new tag or return the existing tag ID if it already exists."""
+        """Create a tag or return the existing tag ID if it already exists."""
         if name is None:
             return None
         normalized_name = name.strip()
@@ -610,7 +637,7 @@ class Database:
                               note_id, tag_id)
 
     def _remove_link(self, table, owner_col, owner_id, tag_id):
-        """Remove a tag link from an entry or note; True if a row was deleted."""
+        """Remove a tag link from an entry or note; True if deleted."""
         if owner_id is None or tag_id is None:
             return False
         sql = "DELETE FROM {t} WHERE {o} = ? AND tag_id = ?".format(
@@ -720,7 +747,10 @@ class Database:
             return {'entries': [], 'notes': []}
 
     def get_entries(self, notebook_id=None, tag_id=None):
-        """Get entries with optional filters."""
+        """Get entries with optional filters.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         if notebook_id is not None and tag_id is not None:
             sql = """SELECT DISTINCT e.* FROM entries e
                      JOIN entry_tags et ON e.id = et.entry_id
@@ -766,7 +796,10 @@ class Database:
             return []
 
     def search(self, query, tag_id=None):
-        """Search entries and notes by content with optional tag filter."""
+        """Search entries and notes by content with optional tag filter.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         pattern = f"%{query}%"
         if tag_id is not None:
             sql = """SELECT id, notebook_id, title, content, created_at,
@@ -939,11 +972,11 @@ class Database:
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error updating notebook status: {e}")
+            sys.stderr.write(f"Error updating notebook status: {e}\n")
             return False
 
     def rename_notebook(self, notebook_id, new_name):
-        """Rename a notebook; False if missing, blank, or name already taken."""
+        """Rename a notebook; False if missing, blank, or already taken."""
         if notebook_id is None or not _is_nonempty_str(new_name):
             return False
         normalized_name = new_name.strip()
@@ -953,8 +986,8 @@ class Database:
         try:
             cur = conn.cursor()
             cur.execute(
-                "SELECT id FROM notebooks WHERE name = ?",
-                (normalized_name,)
+                "SELECT id FROM notebooks WHERE name = ? OR TRIM(name) = ?",
+                (normalized_name, normalized_name)
             )
             if cur.fetchone() is not None:
                 return False
@@ -1050,7 +1083,7 @@ class Database:
             cur.execute(sql, (notebook_id,))
             return cur.fetchone()
         except sqlite3.Error as e:
-            print(f"Error getting notebook: {e}")
+            sys.stderr.write(f"Error getting notebook: {e}\n")
             return None
 
     def get_note_by_id(self, note_id):
@@ -1067,7 +1100,7 @@ class Database:
             cur.execute(sql, (note_id,))
             return cur.fetchone()
         except sqlite3.Error as e:
-            print(f"Error getting note: {e}")
+            sys.stderr.write(f"Error getting note: {e}\n")
             return None
 
     def get_entry_by_title(self, notebook_id, title):
@@ -1097,7 +1130,7 @@ class Database:
             cur.execute(sql, (entry_id,))
             return cur.fetchone()
         except sqlite3.Error as e:
-            print(f"Error getting entry: {e}")
+            sys.stderr.write(f"Error getting entry: {e}\n")
             return None
 
     def get_attachments(self, entry_id=None, note_id=None):

@@ -2861,6 +2861,110 @@ dir = {str(self.dirs['exports'])}
             self.assertIsNone(s_fail['data'])
             self.assertIn('search_boom', s_fail['message'])
 
+    def test_step7_review_hardening(self):
+        """Verify export --overwrite, atomic restore, archived note guard, and padded rename."""
+        work_dir = self.base_dir / 'step7_hardening'
+        work_dir.mkdir(exist_ok=True)
+        try:
+            # 1. export --output refuses silent overwrite unless --overwrite
+            out_file = work_dir / 'existing_export.json'
+            out_file.write_text('{"keep": true}', encoding='utf-8')
+            refused = self.peb.export_data(Args(output=str(out_file)))
+            self.assertIn('already exists', refused['message'])
+            self.assertEqual(
+                out_file.read_text(encoding='utf-8'), '{"keep": true}'
+            )
+            replaced = self.peb.export_data(
+                Args(output=str(out_file), overwrite=True)
+            )
+            self.assertEqual(replaced['message'], f"Data exported to {out_file}")
+            self.assertIn('"notebooks"', out_file.read_text(encoding='utf-8'))
+
+            # 2. create_note blocks archived notebooks and missing entry_id
+            nb = self.peb.create_notebook(Args(name='ArchNoteNB', description='d'))
+            nb_id = nb['data']['id']
+            entry = self.peb.create_entry(
+                Args(notebook_id=nb_id, title='E1', content='body')
+            )
+            entry_id = entry['data']['id']
+            self.peb.set_notebook_status(
+                Args(notebook_id=nb_id, status='archived')
+            )
+            att = work_dir / 'blocked_note.txt'
+            att.write_text('do not copy', encoding='utf-8')
+            before_att = set(self.dirs['attachments'].iterdir())
+            blocked_note = self.peb.create_note(Args(
+                entry_id=entry_id, content='nope', attachments=str(att)
+            ))
+            self.assertIsNone(blocked_note['data'])
+            self.assertIn('archived', blocked_note['message'].lower())
+            self.assertEqual(set(self.dirs['attachments'].iterdir()), before_att)
+            self.assertIsNone(self.peb.db.create_note(entry_id, 'direct nope'))
+            self.assertIsNone(self.peb.db.create_note(999999, 'orphan nope'))
+
+            # 3. restore rolls back attachments on mid-extraction failure
+            self.peb.set_notebook_status(
+                Args(notebook_id=nb_id, status='active')
+            )
+            att2 = work_dir / 'keep_att.txt'
+            att2.write_text('original_bytes', encoding='utf-8')
+            self.peb.create_entry(Args(
+                notebook_id=nb_id,
+                title='E_Restore',
+                content='b',
+                attachments=str(att2)
+            ))
+            backup_res = self.peb.backup(Args())
+            backup_path = Path(
+                backup_res['message'].split('Backup created at ')[-1].strip()
+            )
+            sentinel = self.dirs['attachments'] / 'live_sentinel.txt'
+            sentinel.write_text('live_only', encoding='utf-8')
+            with mock.patch(
+                'peb.shutil.copyfileobj',
+                side_effect=OSError('mid-attachment fail')
+            ):
+                fail_res = self.peb.restore(Args(backup_file=str(backup_path)))
+            self.assertIn('Restore failed', fail_res['message'])
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sentinel.read_text(encoding='utf-8'), 'live_only')
+            self.assertFalse(
+                self.dirs['attachments'].with_name(
+                    f"{self.dirs['attachments'].name}.restore_tmp"
+                ).exists()
+            )
+
+            # 4. import_data warns on stderr when attachment file is missing
+            imp_file = work_dir / 'missing_att_import.json'
+            imp_file.write_text(json.dumps({
+                'notebooks': [[1, 'ImpAttNB', 'd', '2025-01-01 00:00:00', 'active']],
+                'entries': [[1, 1, 'ImpE', 'c', '2025-01-01 00:01:00']],
+                'notes': [],
+                'tags': [],
+                'entry_tags': [],
+                'note_tags': [],
+                'attachments': [[
+                    1, 'missing.csv', 'no_such_uuid.csv', 1, None,
+                    '2025-01-01 00:02:00'
+                ]],
+            }), encoding='utf-8')
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                imp_res = self.peb.import_data(Args(file=str(imp_file)))
+            self.assertEqual(imp_res['message'], 'Data imported successfully')
+            self.assertIn('not found in', err_buf.getvalue())
+
+            # 5. rename_notebook rejects collision with legacy padded name
+            conn = self.peb.db.connect()
+            conn.execute(
+                "INSERT INTO notebooks(name, description, created_at, status) "
+                "VALUES('  PaddedNB  ', 'd', '2025-01-01 00:00:00', 'active')"
+            )
+            conn.commit()
+            self.assertFalse(self.peb.db.rename_notebook(nb_id, 'PaddedNB'))
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
 def make_readonly(path):
     """Make a directory read-only in a cross-platform way"""
     if os.name == 'nt':  # Windows
