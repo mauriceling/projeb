@@ -369,5 +369,92 @@ dir = {str(self.dirs['exports'].absolute())}
         self.assertNotIn("alpha", final_list.stdout)
         self.assertNotIn("beta", final_list.stdout)
 
+    def test_attachment_storage_and_backup_restore_cli(self):
+        """Test CLI attachment storage, missing-file API failure, and backup/restore round-trip."""
+        src_dir = self.test_dir / 'cli_sources'
+        src_dir.mkdir(exist_ok=True)
+        entry_file = src_dir / 'entry_cli.txt'
+        note_file = src_dir / 'note_cli.txt'
+        entry_file.write_text('cli entry payload')
+        note_file.write_text('cli note payload')
+
+        nb_res = self.run_batch_command(
+            'create-notebook --name AttachNB --description Desc'
+        )
+        self.assertEqual(nb_res.returncode, 0, nb_res.stderr)
+
+        # Use explicit subprocess.run list for whitespace-padded CSV
+        env = os.environ.copy()
+        env['PROJEB_CONFIG'] = str(self.config_path)
+        entry_res = subprocess.run(
+            [
+                'python', 'peb.py', 'create-entry',
+                '--notebook-id', '1',
+                '--title', 'CLI_Attach_Entry',
+                '--content', 'Body',
+                '--attachments', f" {entry_file} , "
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+            cwd=os.path.dirname(os.path.abspath(__file__))
+        )
+        self.assertEqual(entry_res.returncode, 0, entry_res.stderr)
+        self.assertIn("Entry created successfully", entry_res.stdout)
+
+        note_res = self.run_batch_command(
+            f'create-note --entry-id 1 --content NoteWithFile --attachments {note_file}'
+        )
+        self.assertEqual(note_res.returncode, 0, note_res.stderr)
+        self.assertIn("Note created successfully", note_res.stdout)
+
+        stored_files = list(self.dirs['attachments'].iterdir())
+        self.assertEqual(len(stored_files), 2)
+        stored_contents = {p.name: p.read_bytes() for p in stored_files}
+        self.assertEqual(
+            set(stored_contents.values()),
+            {b'cli entry payload', b'cli note payload'}
+        )
+
+        # --api create-note with missing attachment must exit 1
+        missing_res = subprocess.run(
+            [
+                'python', 'peb.py', '--api', 'create-note',
+                '--entry-id', '1',
+                '--content', 'BadNote',
+                '--attachments', str(src_dir / 'does_not_exist.txt')
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+            cwd=os.path.dirname(os.path.abspath(__file__))
+        )
+        self.assertEqual(missing_res.returncode, 1)
+
+        # Backup, wipe DB and attachments dir, then restore
+        backup_res = self.run_batch_command('backup')
+        self.assertEqual(backup_res.returncode, 0, backup_res.stderr)
+        backup_file = None
+        for line in backup_res.stdout.splitlines():
+            if "Backup created at" in line:
+                backup_file = self.dirs['backups'] / Path(line.split("at")[-1].strip()).name
+                break
+        self.assertIsNotNone(backup_file)
+
+        os.remove(self.db_file)
+        shutil.rmtree(self.dirs['attachments'])
+
+        restore_res = self.run_batch_command(f'restore --backup-file {backup_file}')
+        self.assertEqual(restore_res.returncode, 0, restore_res.stderr)
+        self.assertIn("Restore completed successfully", restore_res.stdout)
+
+        restored_contents = {
+            p.name: p.read_bytes()
+            for p in self.dirs['attachments'].iterdir()
+        }
+        self.assertEqual(restored_contents, stored_contents)
+
 if __name__ == '__main__':
     unittest.main()

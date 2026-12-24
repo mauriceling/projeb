@@ -1,6 +1,7 @@
 import sqlite3
 import os
 import datetime
+import shutil
 import uuid
 from pathlib import Path
 
@@ -8,9 +9,23 @@ def _now():
     """Return the current local time as 'YYYY-MM-DD HH:MM:SS.ffffff'."""
     return datetime.datetime.now().isoformat(sep=' ')
 
+def _safe_unlink(path):
+    """Remove a file, clearing read-only permissions first if needed."""
+    try:
+        os.chmod(str(path), 0o666)
+    except OSError:
+        pass
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
 class Database:
-    def __init__(self, db_file):
+    def __init__(self, db_file, attachments_dir=None):
         self.db_file = db_file
+        self.attachments_dir = (
+            Path(attachments_dir) if attachments_dir is not None else None
+        )
         self.conn = None
         self.create_database()
 
@@ -147,6 +162,46 @@ class Database:
             print(f"Error getting notebooks: {e}")
             return []
 
+    def _store_attachment(self, cur, entry_id, note_id, file_path):
+        """Copy an attachment into storage and insert its metadata row."""
+        if self.attachments_dir is None:
+            raise OSError("Attachments directory is not configured")
+        src = Path(file_path)
+        if not src.is_file():
+            raise OSError(f"Attachment file not found: {file_path}")
+
+        self.attachments_dir.mkdir(parents=True, exist_ok=True)
+        dest = None
+        stored_name = None
+        for _ in range(5):
+            candidate_name = f"{uuid.uuid4()}{src.suffix}"
+            candidate_path = self.attachments_dir / candidate_name
+            try:
+                with open(candidate_path, 'xb'):
+                    pass
+                dest = candidate_path
+                stored_name = candidate_name
+                break
+            except FileExistsError:
+                continue
+        if dest is None:
+            raise FileExistsError("Could not allocate unique attachment filename")
+
+        try:
+            shutil.copy2(str(src), str(dest))
+        except OSError:
+            _safe_unlink(dest)
+            raise
+
+        sql = """INSERT INTO attachments(original_name, stored_name, entry_id,
+                 note_id, created_at) VALUES(?, ?, ?, ?, ?)"""
+        try:
+            cur.execute(sql, (src.name, stored_name, entry_id, note_id, _now()))
+        except sqlite3.Error:
+            _safe_unlink(dest)
+            raise
+        return dest
+
     def create_entry(self, notebook_id, title, content="", attachments=None):
         """Create a new entry in a notebook."""
         sql = """INSERT INTO entries(notebook_id, title, content, created_at)
@@ -154,41 +209,43 @@ class Database:
         conn = self.connect()
         if conn is None:
             return None
+        copied_files = []
         try:
             cur = conn.cursor()
             cur.execute(sql, (notebook_id, title, content, _now()))
             entry_id = cur.lastrowid
-            
+
             if attachments:
                 for attachment in attachments:
-                    self.add_attachment(entry_id, None, attachment)
-                    
+                    dest = self._store_attachment(cur, entry_id, None, attachment)
+                    copied_files.append(dest)
+
             conn.commit()
             return entry_id
-        except sqlite3.Error as e:
+        except (sqlite3.Error, OSError) as e:
             if conn.in_transaction:
                 conn.rollback()
+            for dest in copied_files:
+                _safe_unlink(dest)
             print(f"Error creating entry: {e}")
             return None
 
     def add_attachment(self, entry_id, note_id, file_path):
         """Add an attachment to an entry or note."""
-        stored_name = f"{uuid.uuid4()}{Path(file_path).suffix}"
-        sql = """INSERT INTO attachments(original_name, stored_name, entry_id, 
-                 note_id, created_at) VALUES(?, ?, ?, ?, ?)"""
-        
         conn = self.connect()
         if conn is None:
             return None
+        dest = None
         try:
             cur = conn.cursor()
-            cur.execute(sql, (Path(file_path).name, stored_name, entry_id, 
-                            note_id, _now()))
+            dest = self._store_attachment(cur, entry_id, note_id, file_path)
             conn.commit()
-            return stored_name
-        except sqlite3.Error as e:
+            return dest.name
+        except (sqlite3.Error, OSError) as e:
             if conn.in_transaction:
                 conn.rollback()
+            if dest is not None:
+                _safe_unlink(dest)
             print(f"Error adding attachment: {e}")
             return None
 
@@ -199,20 +256,24 @@ class Database:
         conn = self.connect()
         if conn is None:
             return None
+        copied_files = []
         try:
             cur = conn.cursor()
             cur.execute(sql, (entry_id, content, _now()))
             note_id = cur.lastrowid
-            
+
             if attachments:
                 for attachment in attachments:
-                    self.add_attachment(None, note_id, attachment)
-                    
+                    dest = self._store_attachment(cur, None, note_id, attachment)
+                    copied_files.append(dest)
+
             conn.commit()
             return note_id
-        except sqlite3.Error as e:
+        except (sqlite3.Error, OSError) as e:
             if conn.in_transaction:
                 conn.rollback()
+            for dest in copied_files:
+                _safe_unlink(dest)
             print(f"Error creating note: {e}")
             return None
 
@@ -618,6 +679,21 @@ class Database:
         try:
             cur = conn.cursor()
             cur.execute(sql, (notebook_id, title))
+            return cur.fetchone()
+        except sqlite3.Error as e:
+            print(f"Error getting entry: {e}")
+            return None
+
+    def get_entry_by_id(self, entry_id):
+        """Get entry by ID."""
+        sql = """SELECT * FROM entries
+                 WHERE id = ?"""
+        conn = self.connect()
+        if conn is None:
+            return None
+        try:
+            cur = conn.cursor()
+            cur.execute(sql, (entry_id,))
             return cur.fetchone()
         except sqlite3.Error as e:
             print(f"Error getting entry: {e}")
