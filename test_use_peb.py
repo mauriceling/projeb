@@ -561,5 +561,149 @@ dir = {str(self.dirs['exports'].absolute())}
         )
         self.assertEqual(bad_res.returncode, 1)
 
+    def test_step6_cli_subcommands_and_note_search(self):
+        """Test init, version, help, notebook rename/status, list-entries, tag ops, and note search."""
+        env = os.environ.copy()
+        env['PROJEB_CONFIG'] = str(self.config_path)
+        cwd = os.path.dirname(os.path.abspath(__file__))
+
+        for cmd in (
+            ['python', 'peb.py', 'version'],
+            ['python', 'peb.py', '--api', 'version'],
+            ['python', 'peb.py', 'help'],
+            ['python', 'peb.py', 'init'],
+        ):
+            res = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=10, env=env, cwd=cwd
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        self.assertEqual(
+            self.run_batch_command(
+                'create-notebook --name LabNB --description Desc'
+            ).returncode,
+            0
+        )
+        self.assertEqual(
+            self.run_batch_command(
+                'rename-notebook --notebook LabNB --new-name RenamedNB'
+            ).returncode,
+            0
+        )
+        self.assertEqual(
+            self.run_batch_command(
+                'set-notebook-status --notebook RenamedNB --status archived'
+            ).returncode,
+            0
+        )
+
+        # Archived notebook blocks create-entry in --api mode (exit 1)
+        blocked = subprocess.run(
+            [
+                'python', 'peb.py', '--api', 'create-entry',
+                '--notebook', 'RenamedNB',
+                '--title', 'Blocked',
+                '--content', 'Nope'
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+            cwd=cwd
+        )
+        self.assertEqual(blocked.returncode, 1)
+
+        # Re-activate and create entry + note via --notebook + --entry
+        self.assertEqual(
+            self.run_batch_command(
+                'set-notebook-status --notebook RenamedNB --status active'
+            ).returncode,
+            0
+        )
+        self.assertEqual(
+            self.run_batch_command(
+                'create-entry --notebook RenamedNB --title Exp1 --content EntryBody'
+            ).returncode,
+            0
+        )
+        self.assertEqual(
+            self.run_batch_command(
+                'add-tag --notebook RenamedNB --entry Exp1 --tag exp_tag'
+            ).returncode,
+            0
+        )
+        list_e = self.run_batch_command(
+            'list-entries --notebook RenamedNB --tag exp_tag'
+        )
+        self.assertEqual(list_e.returncode, 0, list_e.stderr)
+        self.assertIn('Exp1', list_e.stdout)
+
+        note_res = self.run_batch_command(
+            'create-note --notebook RenamedNB --entry Exp1 '
+            '--content UniqueNoteNeedle --tags note_only_cli'
+        )
+        self.assertEqual(note_res.returncode, 0, note_res.stderr)
+        self.assertIn('Note created successfully', note_res.stdout)
+
+        list_n = self.run_batch_command(
+            'list-notes --notebook RenamedNB --entry Exp1'
+        )
+        self.assertEqual(list_n.returncode, 0, list_n.stderr)
+        self.assertIn('UniqueNoteNeedle', list_n.stdout)
+
+        # Search finds note by note-only tag
+        search_n = self.run_batch_command(
+            'search --query UniqueNoteNeedle --tag note_only_cli'
+        )
+        self.assertEqual(search_n.returncode, 0, search_n.stderr)
+        self.assertIn('UniqueNoteNeedle', search_n.stdout)
+        self.assertIn('note', search_n.stdout)
+
+        # rename-tag, remove-tag, delete-tag
+        self.assertEqual(
+            self.run_batch_command(
+                'rename-tag --old-tag exp_tag --new-tag exp_tag_v2'
+            ).returncode,
+            0
+        )
+        self.assertEqual(
+            self.run_batch_command(
+                'remove-tag --notebook RenamedNB --entry Exp1 --tag exp_tag_v2'
+            ).returncode,
+            0
+        )
+        self.assertEqual(
+            self.run_batch_command('delete-tag --tag exp_tag_v2').returncode,
+            0
+        )
+
+        # --api failure exit code 1 checks for Step 6 commands
+        for bad_api_cmd in (
+            ['python', 'peb.py', '--api', 'rename-notebook',
+             '--notebook', 'NoSuchNB', '--new-name', 'X'],
+            ['python', 'peb.py', '--api', 'rename-tag',
+             '--old-tag', 'no_such_tag', '--new-tag', 'Y'],
+            ['python', 'peb.py', '--api', 'delete-tag',
+             '--tag', 'exp_tag_v2'],
+            ['python', 'peb.py', '--api', 'remove-tag',
+             '--notebook', 'RenamedNB', '--entry', 'Exp1', '--tag', 'note_only_cli'],
+            ['python', 'peb.py', '--api', 'create-note',
+             '--entry-id', '1', '--notebook', 'RenamedNB', '--entry', 'Exp1',
+             '--content', 'Ambiguous'],
+            ['python', 'peb.py', '--api', 'list-notes',
+             '--notebook', 'RenamedNB'],
+        ):
+            bad_api_res = subprocess.run(
+                bad_api_cmd,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=env,
+                cwd=cwd
+            )
+            self.assertEqual(
+                bad_api_res.returncode, 1, f"Expected exit 1 for {bad_api_cmd}"
+            )
+
 if __name__ == '__main__':
     unittest.main()
