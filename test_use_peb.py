@@ -331,6 +331,14 @@ dir = {str(self.dirs['exports'].absolute())}
                         f"Import failed: {import_result.stderr}")
         self.assertIn("Data imported successfully", import_result.stdout)
 
+        # Verify imported notebook and entry exist in the restored DB
+        nb_list = self.run_batch_command('list-notebooks')
+        self.assertEqual(nb_list.returncode, 0, nb_list.stderr)
+        self.assertIn("TestNotebook", nb_list.stdout)
+        entry_search = self.run_batch_command('search --query TestContent')
+        self.assertEqual(entry_search.returncode, 0, entry_search.stderr)
+        self.assertIn("TestEntry", entry_search.stdout)
+
     def test_tag_name_resolution_and_idempotency(self):
         """Test idempotent tag creation and name resolution in CLI mode"""
         self.run_batch_command(
@@ -455,6 +463,103 @@ dir = {str(self.dirs['exports'].absolute())}
             for p in self.dirs['attachments'].iterdir()
         }
         self.assertEqual(restored_contents, stored_contents)
+
+    def test_lossless_export_output_and_import_cli(self):
+        """Test CLI export --output, collision-free import, and --api malformed rejection."""
+        src_dir = self.test_dir / 'cli_export_src'
+        src_dir.mkdir(exist_ok=True)
+        att_file = src_dir / 'cli_sample.txt'
+        att_file.write_text('cli export attachment', encoding='utf-8')
+
+        self.assertEqual(
+            self.run_batch_command(
+                'create-notebook --name ExportNB --description ExportDesc'
+            ).returncode,
+            0
+        )
+        self.assertEqual(
+            self.run_batch_command(
+                f'create-entry --notebook-id 1 --title ExportEntry '
+                f'--content UniqueExportBody --tags alpha,beta '
+                f'--attachments {att_file}'
+            ).returncode,
+            0
+        )
+        self.assertEqual(
+            self.run_batch_command(
+                f'create-note --entry-id 1 --content ExportNoteBody '
+                f'--tags beta,gamma --attachments {att_file}'
+            ).returncode,
+            0
+        )
+
+        custom_out = self.test_dir / 'cli_custom_export.json'
+        exp_res = self.run_batch_command(f'export --output {custom_out}')
+        self.assertEqual(exp_res.returncode, 0, exp_res.stderr)
+        self.assertIn(f"Data exported to {custom_out}", exp_res.stdout)
+        self.assertTrue(custom_out.is_file())
+
+        # Wipe DB and pre-populate colliding ID=1 records
+        os.remove(self.db_file)
+        self.assertEqual(
+            self.run_batch_command(
+                'create-notebook --name ExistingNB --description Keep'
+            ).returncode,
+            0
+        )
+        self.assertEqual(
+            self.run_batch_command(
+                'create-entry --notebook-id 1 --title ExistingEntry '
+                '--content ExistingBody --tags existing_only'
+            ).returncode,
+            0
+        )
+        self.assertEqual(
+            self.run_batch_command(
+                'create-note --entry-id 1 --content ExistingNote '
+                '--tags existing_only'
+            ).returncode,
+            0
+        )
+
+        imp_res = self.run_batch_command(f'import --file {custom_out}')
+        self.assertEqual(imp_res.returncode, 0, imp_res.stderr)
+        self.assertIn("Data imported successfully", imp_res.stdout)
+
+        notes_res = self.run_batch_command('list-notes --entry-id 2')
+        self.assertEqual(notes_res.returncode, 0, notes_res.stderr)
+        self.assertIn("ExportNoteBody", notes_res.stdout)
+
+        tags_res = self.run_batch_command('list-tags')
+        self.assertEqual(tags_res.returncode, 0, tags_res.stderr)
+        for tag in ('alpha', 'beta', 'gamma', 'existing_only'):
+            self.assertIn(tag, tags_res.stdout)
+
+        search_ok = self.run_batch_command(
+            'search --query UniqueExportBody --tag alpha'
+        )
+        self.assertEqual(search_ok.returncode, 0, search_ok.stderr)
+        self.assertIn("UniqueExportBody", search_ok.stdout)
+
+        search_isolated = self.run_batch_command(
+            'search --query UniqueExportBody --tag existing_only'
+        )
+        self.assertEqual(search_isolated.returncode, 0, search_isolated.stderr)
+        self.assertNotIn("UniqueExportBody", search_isolated.stdout)
+
+        bad_json = self.test_dir / 'bad_import.json'
+        bad_json.write_text('[]', encoding='utf-8')
+        env = os.environ.copy()
+        env['PROJEB_CONFIG'] = str(self.config_path)
+        bad_res = subprocess.run(
+            ['python', 'peb.py', '--api', 'import', '--file', str(bad_json)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+            cwd=os.path.dirname(os.path.abspath(__file__))
+        )
+        self.assertEqual(bad_res.returncode, 1)
 
 if __name__ == '__main__':
     unittest.main()

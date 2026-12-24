@@ -9,6 +9,7 @@ from datetime import datetime
 from tabulate import tabulate
 import json
 import shutil
+import tempfile
 import zipfile
 
 class ProjEB:
@@ -309,77 +310,132 @@ class ProjEB:
 
     def export_data(self, args):
         """Export data to JSON format"""
+        tmp_path = None
         try:
-            export_dir = Path(self.config['export']['dir'])
-            
-            # Test if directory is writable by attempting to create a test file
-            test_file = export_dir / '.write_test'
+            output_arg = getattr(args, 'output', None)
+            if output_arg is not None:
+                if (
+                    not isinstance(output_arg, (str, Path))
+                    or not str(output_arg).strip()
+                ):
+                    return self._output(
+                        "Export failed: Output file path cannot be empty"
+                    )
+                export_path = Path(str(output_arg).strip())
+                if export_path.exists() and export_path.is_dir():
+                    return self._output(
+                        f"Export failed: Output path '{export_path}' "
+                        "is a directory"
+                    )
+                db_path = Path(self.config['database']['file']).resolve()
+                if export_path.resolve() == db_path:
+                    return self._output(
+                        f"Export failed: Output path '{export_path}' "
+                        "cannot overwrite active database"
+                    )
+                target_dir = (
+                    export_path.parent if str(export_path.parent) else Path('.')
+                )
+            else:
+                target_dir = Path(self.config['export']['dir'])
+                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+                export_path = target_dir / f"export_{timestamp}.json"
+
+            if not target_dir.is_dir():
+                return self._output(
+                    f"Export failed: Directory {target_dir} is not writable"
+                )
+
+            if export_path.exists() and not os.access(
+                str(export_path), os.W_OK
+            ):
+                return self._output(
+                    f"Export failed: File {export_path} is not writable"
+                )
+
+            export_data = self.db.get_export_data()
+            serialized = json.dumps(
+                export_data, indent=2, sort_keys=True, default=str
+            )
+
             try:
-                test_file.touch()
-                test_file.unlink()
+                with tempfile.NamedTemporaryFile(
+                    mode='w',
+                    encoding='utf-8',
+                    dir=str(target_dir),
+                    prefix='.projeb_export_',
+                    suffix='.tmp',
+                    delete=False
+                ) as tmp_file:
+                    tmp_path = Path(tmp_file.name)
+                    tmp_file.write(serialized)
             except (PermissionError, OSError):
-                return self._output(f"Export failed: Directory {export_dir} is not writable")
-            
-            export_data = {
-                'notebooks': self.db.get_notebooks(),
-                'entries': self.db.get_entries(),
-                'notes': [],
-                'tags': self.db.get_tags()
-            }
-            
-            export_path = export_dir / f"export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-            with open(export_path, 'w') as f:
-                json.dump(export_data, f, indent=2, default=str)
-                
+                return self._output(
+                    f"Export failed: Directory {target_dir} is not writable"
+                )
+
+            os.replace(str(tmp_path), str(export_path))
+            tmp_path = None
             return self._output(f"Data exported to {export_path}")
-        except (PermissionError, OSError) as e:
+        except (sqlite3.Error, PermissionError, OSError, ValueError) as e:
             return self._output(f"Export failed: {str(e)}")
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     def import_data(self, args):
         """Import data from JSON file"""
+        raw_file = getattr(args, 'file', None)
+        if (
+            raw_file is None
+            or not isinstance(raw_file, (str, Path))
+            or not str(raw_file).strip()
+        ):
+            return self._output(
+                "Import failed: Import file path cannot be empty"
+            )
         try:
-            with open(args.file, 'r') as f:
+            import_path = Path(str(raw_file).strip())
+            if not import_path.exists():
+                return self._output(
+                    f"Import failed: File not found: {import_path}"
+                )
+            if import_path.is_dir():
+                return self._output(
+                    f"Import failed: Path '{import_path}' is a directory"
+                )
+            with open(import_path, 'r', encoding='utf-8') as f:
                 import_data = json.load(f)
-                
-            # Import notebooks and store ID mappings
-            notebook_map = {}
-            for notebook in import_data.get('notebooks', []):
-                new_id = self.db.create_notebook(notebook[1], notebook[2])
-                notebook_map[notebook[0]] = new_id
-                
-            # Import entries with updated notebook IDs
-            entry_map = {}
-            for entry in import_data.get('entries', []):
-                new_notebook_id = notebook_map.get(entry[1])
-                if new_notebook_id:
-                    new_id = self.db.create_entry(
-                        new_notebook_id,
-                        entry[2],
-                        entry[3]
-                    )
-                    entry_map[entry[0]] = new_id
-                    
-            # Import tags
-            tag_map = {}
-            for tag in import_data.get('tags', []):
-                new_id = self.db.create_tag(tag[1], tag[2])
-                tag_map[tag[0]] = new_id
-                
-            # Import entry-tag relationships
-            for entry in import_data.get('entries', []):
-                old_entry_id = entry[0]
-                new_entry_id = entry_map.get(old_entry_id)
-                if new_entry_id:
-                    # Get tags for this entry from original database
-                    entry_tags = self.db.get_entry_tags(old_entry_id)
-                    for tag in entry_tags:
-                        new_tag_id = tag_map.get(tag[0])
-                        if new_tag_id:
-                            self.db.add_tag_to_entry(new_entry_id, new_tag_id)
-                
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            return self._output(f"Import failed: Invalid JSON file: {e}")
+        except (ValueError, OSError) as e:
+            return self._output(f"Import failed: {e}")
+
+        try:
+            summary = self.db.import_records(import_data)
+            skipped_parts = []
+            if summary['skipped_entries']:
+                skipped_parts.append(
+                    f"{summary['skipped_entries']} entry(ies)"
+                )
+            if summary['skipped_notes']:
+                skipped_parts.append(f"{summary['skipped_notes']} note(s)")
+            if summary['skipped_attachments']:
+                skipped_parts.append(
+                    f"{summary['skipped_attachments']} attachment(s)"
+                )
+            if skipped_parts:
+                sys.stderr.write(
+                    "Warning: Skipped duplicate "
+                    + ", ".join(skipped_parts)
+                    + " already present in destination.\n"
+                )
             return self._output("Data imported successfully")
-        except Exception as e:
-            return self._output(f"Import failed: {str(e)}")
+        except (ValueError, OSError, sqlite3.Error) as e:
+            return self._output(f"Import failed: {e}")
 
     def backup(self, args):
         """Create a backup of the entire ELN"""
@@ -587,6 +643,7 @@ def main():
 
     # Export/Import
     export_parser = subparsers.add_parser('export', help='Export data')
+    export_parser.add_argument('--output', help='Output file path')
     import_parser = subparsers.add_parser('import', help='Import data')
     import_parser.add_argument('--file', required=True, help='Import file path')
 

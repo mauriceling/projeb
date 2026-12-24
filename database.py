@@ -20,6 +20,239 @@ def _safe_unlink(path):
     except OSError:
         pass
 
+_EXPORT_TABLES = (
+    'notebooks',
+    'entries',
+    'notes',
+    'tags',
+    'entry_tags',
+    'note_tags',
+    'attachments',
+)
+
+def _is_int(value):
+    """Return True if value is an int (excluding bool)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+def _is_nonempty_str(value):
+    """Return True if value is a non-blank string."""
+    return isinstance(value, str) and value.strip() != ''
+
+def _validate_import_payload(data):
+    """Validate and normalize an import JSON payload before DB writes."""
+    if not isinstance(data, dict):
+        raise ValueError("JSON root must be an object")
+
+    unknown_keys = sorted(set(data.keys()) - set(_EXPORT_TABLES))
+    if unknown_keys:
+        raise ValueError(
+            f"Unknown top-level key(s): {', '.join(unknown_keys)}"
+        )
+
+    for key in _EXPORT_TABLES:
+        if key in data and not isinstance(data[key], list):
+            raise ValueError(f"'{key}' must be a list")
+
+    nb_ids = set()
+    notebooks = []
+    for i, row in enumerate(data.get('notebooks', [])):
+        if not isinstance(row, (list, tuple)) or not (3 <= len(row) <= 5):
+            raise ValueError(
+                f"Invalid row at 'notebooks[{i}]' (expected 3-5 elements)"
+            )
+        old_id, name, desc = row[0], row[1], row[2]
+        if not _is_int(old_id) or old_id in nb_ids:
+            raise ValueError(f"Invalid or duplicate id at 'notebooks[{i}]'")
+        if not _is_nonempty_str(name):
+            raise ValueError(f"Invalid 'name' at 'notebooks[{i}]'")
+        if desc is not None and not isinstance(desc, str):
+            raise ValueError(f"Invalid 'description' at 'notebooks[{i}]'")
+        created_at = row[3] if len(row) >= 4 else _now()
+        if not _is_nonempty_str(created_at):
+            raise ValueError(f"Invalid 'created_at' at 'notebooks[{i}]'")
+        raw_status = row[4] if len(row) == 5 else 'active'
+        status = 'active' if raw_status is None else raw_status
+        if status not in ('active', 'archived'):
+            raise ValueError(
+                f"Invalid status '{status}' at 'notebooks[{i}]' "
+                "(expected 'active' or 'archived')"
+            )
+        nb_ids.add(old_id)
+        notebooks.append((old_id, name, desc, created_at, status))
+
+    entry_ids = set()
+    entries = []
+    for i, row in enumerate(data.get('entries', [])):
+        if not isinstance(row, (list, tuple)) or len(row) not in (4, 5):
+            raise ValueError(
+                f"Invalid row at 'entries[{i}]' (expected 4-5 elements)"
+            )
+        old_id, old_nb_id, title, content = row[0], row[1], row[2], row[3]
+        if not _is_int(old_id) or old_id in entry_ids:
+            raise ValueError(f"Invalid or duplicate id at 'entries[{i}]'")
+        if not _is_int(old_nb_id):
+            raise ValueError(f"Invalid 'notebook_id' at 'entries[{i}]'")
+        if old_nb_id not in nb_ids:
+            raise ValueError(
+                f"Dangling notebook_id={old_nb_id} at 'entries[{i}]'"
+            )
+        if not _is_nonempty_str(title):
+            raise ValueError(f"Invalid 'title' at 'entries[{i}]'")
+        if content is not None and not isinstance(content, str):
+            raise ValueError(f"Invalid 'content' at 'entries[{i}]'")
+        created_at = row[4] if len(row) == 5 else _now()
+        if not _is_nonempty_str(created_at):
+            raise ValueError(f"Invalid 'created_at' at 'entries[{i}]'")
+        entry_ids.add(old_id)
+        entries.append((old_id, old_nb_id, title, content, created_at))
+
+    note_ids = set()
+    notes = []
+    for i, row in enumerate(data.get('notes', [])):
+        if not isinstance(row, (list, tuple)) or len(row) not in (3, 4):
+            raise ValueError(
+                f"Invalid row at 'notes[{i}]' (expected 3-4 elements)"
+            )
+        old_id, old_entry_id, content = row[0], row[1], row[2]
+        if not _is_int(old_id) or old_id in note_ids:
+            raise ValueError(f"Invalid or duplicate id at 'notes[{i}]'")
+        if not _is_int(old_entry_id):
+            raise ValueError(f"Invalid 'entry_id' at 'notes[{i}]'")
+        if old_entry_id not in entry_ids:
+            raise ValueError(
+                f"Dangling entry_id={old_entry_id} at 'notes[{i}]'"
+            )
+        if not isinstance(content, str):
+            raise ValueError(f"Invalid 'content' at 'notes[{i}]'")
+        created_at = row[3] if len(row) == 4 else _now()
+        if not _is_nonempty_str(created_at):
+            raise ValueError(f"Invalid 'created_at' at 'notes[{i}]'")
+        note_ids.add(old_id)
+        notes.append((old_id, old_entry_id, content, created_at))
+
+    tag_ids = set()
+    tags = []
+    for i, row in enumerate(data.get('tags', [])):
+        if not isinstance(row, (list, tuple)) or len(row) not in (2, 3):
+            raise ValueError(
+                f"Invalid row at 'tags[{i}]' (expected 2-3 elements)"
+            )
+        old_id, name = row[0], row[1]
+        desc = row[2] if len(row) == 3 else ""
+        if not _is_int(old_id) or old_id in tag_ids:
+            raise ValueError(f"Invalid or duplicate id at 'tags[{i}]'")
+        if not _is_nonempty_str(name):
+            raise ValueError(f"Invalid 'name' at 'tags[{i}]'")
+        if desc is not None and not isinstance(desc, str):
+            raise ValueError(f"Invalid 'description' at 'tags[{i}]'")
+        tag_ids.add(old_id)
+        tags.append((old_id, name, desc))
+
+    entry_tags = []
+    for i, row in enumerate(data.get('entry_tags', [])):
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            raise ValueError(
+                f"Invalid row at 'entry_tags[{i}]' (expected 2 elements)"
+            )
+        old_entry_id, old_tag_id = row[0], row[1]
+        if not _is_int(old_entry_id):
+            raise ValueError(f"Invalid 'entry_id' at 'entry_tags[{i}]'")
+        if not _is_int(old_tag_id):
+            raise ValueError(f"Invalid 'tag_id' at 'entry_tags[{i}]'")
+        if old_entry_id not in entry_ids:
+            raise ValueError(
+                f"Dangling entry_id={old_entry_id} at 'entry_tags[{i}]'"
+            )
+        if old_tag_id not in tag_ids:
+            raise ValueError(
+                f"Dangling tag_id={old_tag_id} at 'entry_tags[{i}]'"
+            )
+        entry_tags.append((old_entry_id, old_tag_id))
+
+    note_tags = []
+    for i, row in enumerate(data.get('note_tags', [])):
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            raise ValueError(
+                f"Invalid row at 'note_tags[{i}]' (expected 2 elements)"
+            )
+        old_note_id, old_tag_id = row[0], row[1]
+        if not _is_int(old_note_id):
+            raise ValueError(f"Invalid 'note_id' at 'note_tags[{i}]'")
+        if not _is_int(old_tag_id):
+            raise ValueError(f"Invalid 'tag_id' at 'note_tags[{i}]'")
+        if old_note_id not in note_ids:
+            raise ValueError(
+                f"Dangling note_id={old_note_id} at 'note_tags[{i}]'"
+            )
+        if old_tag_id not in tag_ids:
+            raise ValueError(
+                f"Dangling tag_id={old_tag_id} at 'note_tags[{i}]'"
+            )
+        note_tags.append((old_note_id, old_tag_id))
+
+    att_ids = set()
+    attachments = []
+    for i, row in enumerate(data.get('attachments', [])):
+        if not isinstance(row, (list, tuple)) or len(row) != 6:
+            raise ValueError(
+                f"Invalid row at 'attachments[{i}]' (expected 6 elements)"
+            )
+        old_id, orig, stored, old_entry_id, old_note_id, created_at = row
+        if not _is_int(old_id) or old_id in att_ids:
+            raise ValueError(f"Invalid or duplicate id at 'attachments[{i}]'")
+        if not _is_nonempty_str(orig):
+            raise ValueError(
+                f"Invalid 'original_name' at 'attachments[{i}]'"
+            )
+        if (
+            not isinstance(stored, str)
+            or not stored.strip()
+            or '\x00' in stored
+            or ':' in stored
+            or '/' in stored
+            or '\\' in stored
+            or stored in ('.', '..')
+            or Path(stored).name != stored
+        ):
+            raise ValueError(
+                f"Invalid stored_name '{stored}' at 'attachments[{i}]'"
+            )
+        if (old_entry_id is None) == (old_note_id is None):
+            raise ValueError(
+                f"Attachment at 'attachments[{i}]' must reference "
+                "exactly one of entry_id or note_id"
+            )
+        if old_entry_id is not None:
+            if not _is_int(old_entry_id):
+                raise ValueError(f"Invalid 'entry_id' at 'attachments[{i}]'")
+            if old_entry_id not in entry_ids:
+                raise ValueError(
+                    f"Dangling entry_id={old_entry_id} at 'attachments[{i}]'"
+                )
+        if old_note_id is not None:
+            if not _is_int(old_note_id):
+                raise ValueError(f"Invalid 'note_id' at 'attachments[{i}]'")
+            if old_note_id not in note_ids:
+                raise ValueError(
+                    f"Dangling note_id={old_note_id} at 'attachments[{i}]'"
+                )
+        if not _is_nonempty_str(created_at):
+            raise ValueError(f"Invalid 'created_at' at 'attachments[{i}]'")
+        att_ids.add(old_id)
+        attachments.append(
+            (old_id, orig, stored, old_entry_id, old_note_id, created_at)
+        )
+
+    return {
+        'notebooks': notebooks,
+        'entries': entries,
+        'notes': notes,
+        'tags': tags,
+        'entry_tags': entry_tags,
+        'note_tags': note_tags,
+        'attachments': attachments,
+    }
+
 class Database:
     def __init__(self, db_file, attachments_dir=None):
         self.db_file = db_file
@@ -758,6 +991,188 @@ class Database:
         except sqlite3.Error as e:
             print(f"Error getting tag: {e}")
             return None
+
+    def get_export_data(self):
+        """Return all database tables with deterministic primary-key order."""
+        conn = self.connect()
+        if conn is None:
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, name, description, created_at, status "
+            "FROM notebooks ORDER BY id ASC"
+        )
+        notebooks = cur.fetchall()
+        cur.execute(
+            "SELECT id, notebook_id, title, content, created_at "
+            "FROM entries ORDER BY id ASC"
+        )
+        entries = cur.fetchall()
+        cur.execute(
+            "SELECT id, entry_id, content, created_at "
+            "FROM notes ORDER BY id ASC"
+        )
+        notes = cur.fetchall()
+        cur.execute(
+            "SELECT id, name, description FROM tags ORDER BY id ASC"
+        )
+        tags = cur.fetchall()
+        cur.execute(
+            "SELECT entry_id, tag_id FROM entry_tags "
+            "ORDER BY entry_id ASC, tag_id ASC"
+        )
+        entry_tags = cur.fetchall()
+        cur.execute(
+            "SELECT note_id, tag_id FROM note_tags "
+            "ORDER BY note_id ASC, tag_id ASC"
+        )
+        note_tags = cur.fetchall()
+        cur.execute(
+            "SELECT id, original_name, stored_name, entry_id, note_id, "
+            "created_at FROM attachments ORDER BY id ASC"
+        )
+        attachments = cur.fetchall()
+        return {
+            'notebooks': notebooks,
+            'entries': entries,
+            'notes': notes,
+            'tags': tags,
+            'entry_tags': entry_tags,
+            'note_tags': note_tags,
+            'attachments': attachments,
+        }
+
+    def import_records(self, data):
+        """Validate and atomically import records with payload-only FK maps."""
+        normalized = _validate_import_payload(data)
+        conn = self.connect()
+        if conn is None:
+            raise sqlite3.Error("Cannot connect to database")
+        try:
+            cur = conn.cursor()
+
+            notebook_map = {}
+            for old_id, name, desc, created_at, status in (
+                normalized['notebooks']
+            ):
+                cur.execute(
+                    "SELECT id FROM notebooks WHERE name = ?", (name,)
+                )
+                existing = cur.fetchone()
+                if existing:
+                    notebook_map[old_id] = existing[0]
+                else:
+                    cur.execute(
+                        "INSERT INTO notebooks(name, description, created_at, "
+                        "status) VALUES(?, ?, ?, ?)",
+                        (name, desc, created_at, status)
+                    )
+                    notebook_map[old_id] = cur.lastrowid
+
+            entry_map = {}
+            skipped_entries = 0
+            for old_id, old_nb_id, title, content, created_at in (
+                normalized['entries']
+            ):
+                new_nb_id = notebook_map[old_nb_id]
+                cur.execute(
+                    "SELECT id FROM entries WHERE notebook_id = ? "
+                    "AND title = ?",
+                    (new_nb_id, title)
+                )
+                if cur.fetchone() is None:
+                    cur.execute(
+                        "INSERT INTO entries(notebook_id, title, content, "
+                        "created_at) VALUES(?, ?, ?, ?)",
+                        (new_nb_id, title, content, created_at)
+                    )
+                    entry_map[old_id] = cur.lastrowid
+                else:
+                    skipped_entries += 1
+
+            note_map = {}
+            skipped_notes = 0
+            for old_id, old_entry_id, content, created_at in (
+                normalized['notes']
+            ):
+                new_entry_id = entry_map.get(old_entry_id)
+                if new_entry_id is not None:
+                    cur.execute(
+                        "INSERT INTO notes(entry_id, content, created_at) "
+                        "VALUES(?, ?, ?)",
+                        (new_entry_id, content, created_at)
+                    )
+                    note_map[old_id] = cur.lastrowid
+                else:
+                    skipped_notes += 1
+
+            tag_map = {}
+            sql_get_tag = self._TAG_BY_NAME_SQL.format(cols="id")
+            for old_id, name, desc in normalized['tags']:
+                trimmed = name.strip()
+                cur.execute(sql_get_tag, (trimmed,) * 3)
+                existing = cur.fetchone()
+                if existing:
+                    tag_map[old_id] = existing[0]
+                else:
+                    cur.execute(
+                        "INSERT INTO tags(name, description) VALUES(?, ?)",
+                        (trimmed, desc)
+                    )
+                    tag_map[old_id] = cur.lastrowid
+
+            for old_entry_id, old_tag_id in normalized['entry_tags']:
+                new_entry_id = entry_map.get(old_entry_id)
+                new_tag_id = tag_map.get(old_tag_id)
+                if new_entry_id is not None and new_tag_id is not None:
+                    cur.execute(
+                        "INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) "
+                        "VALUES(?, ?)",
+                        (new_entry_id, new_tag_id)
+                    )
+
+            for old_note_id, old_tag_id in normalized['note_tags']:
+                new_note_id = note_map.get(old_note_id)
+                new_tag_id = tag_map.get(old_tag_id)
+                if new_note_id is not None and new_tag_id is not None:
+                    cur.execute(
+                        "INSERT OR IGNORE INTO note_tags(note_id, tag_id) "
+                        "VALUES(?, ?)",
+                        (new_note_id, new_tag_id)
+                    )
+
+            skipped_attachments = 0
+            for (
+                _, orig, stored, old_entry_id, old_note_id, created_at
+            ) in normalized['attachments']:
+                if old_entry_id is not None:
+                    new_entry_id = entry_map.get(old_entry_id)
+                    if new_entry_id is None:
+                        skipped_attachments += 1
+                        continue
+                    new_note_id = None
+                else:
+                    new_note_id = note_map.get(old_note_id)
+                    if new_note_id is None:
+                        skipped_attachments += 1
+                        continue
+                    new_entry_id = None
+                cur.execute(
+                    "INSERT INTO attachments(original_name, stored_name, "
+                    "entry_id, note_id, created_at) VALUES(?, ?, ?, ?, ?)",
+                    (orig, stored, new_entry_id, new_note_id, created_at)
+                )
+
+            conn.commit()
+            return {
+                'skipped_entries': skipped_entries,
+                'skipped_notes': skipped_notes,
+                'skipped_attachments': skipped_attachments,
+            }
+        except sqlite3.Error:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
     def close(self):
         """Close the database connection idempotently."""

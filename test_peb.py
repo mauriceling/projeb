@@ -1,5 +1,7 @@
 import unittest
 from unittest import mock
+import contextlib
+import io
 import os
 import json
 import sqlite3
@@ -38,6 +40,7 @@ class Args:
         self.entry_id = None
         self.title = None
         self.new_tag = None
+        self.output = None
         # Override with provided values
         for key, value in kwargs.items():
             setattr(self, key, value)
@@ -357,50 +360,620 @@ dir = {str(self.dirs['exports'].absolute())}
         self.assertEqual(restored_tags['data'], original_tags['data'])
 
     def test_export_import_functionality(self):
-        """Test export and import functionality"""
-        # Create test data with a static name
-        notebook_name = "Test_Export_Import_Notebook"
-        notebook = self.peb.create_notebook(Args(
-            name=notebook_name,
-            description='Test Description'
-        ))
-        self.assertIsNotNone(notebook.get('data'))
-        
-        # Clean up timestamps and normalize IDs for comparison
-        def clean_data(data):
-            for item in data:
-                item['Created'] = 'TIMESTAMP'
-                if 'Name' in item and '_' in item['Name']:
-                    item['Name'] = item['Name'].split('_')[0] + '_ID'
-                # Reset IDs to normalized values
-                if 'ID' in item:
-                    item['ID'] = 1
-        
-        # Store original data and clean it
-        original_notebooks = self.peb.list_notebooks(None)
-        clean_data(original_notebooks['data'])
-        
-        # Export and reimport data
-        export_result = self.peb.export_data(Args())
-        self.assertTrue(export_result['message'].startswith('Data exported to'))
-        
-        # Clean database and import
-        self.peb.db.close()
-        os.remove(self.db_file)
-        self.peb = ProjEB(api_mode=True)
-        
-        # Import and verify
-        import_result = self.peb.import_data(Args(
-            file=str(export_result['message'].split('to ')[-1].strip())
-        ))
-        self.assertEqual(import_result['message'], 'Data imported successfully')
-        
-        # Get imported data and clean it
-        imported_notebooks = self.peb.list_notebooks(None)
-        clean_data(imported_notebooks['data'])
-        
-        # Compare cleaned data
-        self.assertEqual(imported_notebooks['data'], original_notebooks['data'])
+        """Test lossless export and import across all 7 tables and metadata."""
+        src_dir = self.base_dir / 'src_export_rt'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            entry_att = src_dir / 'entry_sample.txt'
+            note_att = src_dir / 'note_sample.bin'
+            entry_att.write_text('entry file body', encoding='utf-8')
+            note_att.write_bytes(b'\x00\x01note-bin')
+
+            nb1 = self.peb.create_notebook(Args(
+                name="Test_Export_Active_NB",
+                description="Active description"
+            ))
+            nb2 = self.peb.create_notebook(Args(
+                name="Test_Export_Archived_NB",
+                description="Archived description"
+            ))
+            self.assertIsNotNone(nb1.get('data'))
+            self.assertIsNotNone(nb2.get('data'))
+            self.assertTrue(
+                self.peb.db.update_notebook_status(nb2['data']['id'], 'archived')
+            )
+
+            desc_tag_id = self.peb.db.create_tag(
+                "desc_tag", "custom tag description"
+            )
+            self.assertIsNotNone(desc_tag_id)
+
+            entry = self.peb.create_entry(Args(
+                notebook_id=nb1['data']['id'],
+                title="Experiment 01",
+                content="Volume: 25 µL at 37 °C",
+                tags="desc_tag,entry_tag",
+                attachments=str(entry_att)
+            ))
+            self.assertIsNotNone(entry.get('data'))
+
+            note = self.peb.create_note(Args(
+                entry_id=entry['data']['id'],
+                content="Follow-up note ±0.1",
+                tags="desc_tag,note_tag",
+                attachments=str(note_att)
+            ))
+            self.assertIsNotNone(note.get('data'))
+
+            original_snapshot = self.peb.db.get_export_data()
+
+            export_result = self.peb.export_data(Args())
+            self.assertTrue(
+                export_result['message'].startswith('Data exported to')
+            )
+            export_file = Path(
+                export_result['message'].split('Data exported to ')[-1].strip()
+            )
+            raw_text = export_file.read_text(encoding='utf-8')
+            parsed = json.loads(raw_text)
+            self.assertEqual(
+                list(parsed.keys()),
+                [
+                    'attachments',
+                    'entries',
+                    'entry_tags',
+                    'note_tags',
+                    'notebooks',
+                    'notes',
+                    'tags',
+                ]
+            )
+            self.assertEqual(
+                raw_text,
+                json.dumps(parsed, indent=2, sort_keys=True, default=str)
+            )
+
+            # Wipe DB and re-import into a fresh instance
+            self.peb.db.close()
+            os.remove(self.db_file)
+            self.peb = ProjEB(api_mode=True)
+
+            import_result = self.peb.import_data(Args(file=str(export_file)))
+            self.assertEqual(
+                import_result['message'], 'Data imported successfully'
+            )
+
+            restored_snapshot = self.peb.db.get_export_data()
+            self.assertEqual(restored_snapshot, original_snapshot)
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_import_remaps_fks_into_nonempty_db_and_is_idempotent(self):
+        """Import remaps FKs strictly from payload without ID collision and is idempotent."""
+        src_dir = self.base_dir / 'src_nonempty_imp'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            att_file = src_dir / 'imp_att.txt'
+            att_file.write_text('imp payload', encoding='utf-8')
+
+            # Build source DB (IDs start at 1)
+            src_nb = self.peb.create_notebook(Args(
+                name="Imported_NB", description="Imported NB desc"
+            ))
+            src_shared_nb = self.peb.create_notebook(Args(
+                name="Shared_NB", description="Imported shared desc"
+            ))
+            src_entry = self.peb.create_entry(Args(
+                notebook_id=src_nb['data']['id'],
+                title="Imported_Entry",
+                content="Imported body",
+                tags="imp_tag",
+                attachments=str(att_file)
+            ))
+            self.peb.create_note(Args(
+                entry_id=src_entry['data']['id'],
+                content="Imported note",
+                tags="imp_note_tag",
+                attachments=str(att_file)
+            ))
+            shared_dup = self.peb.create_entry(Args(
+                notebook_id=src_shared_nb['data']['id'],
+                title="Shared_Entry",
+                content="Should NOT overwrite",
+                tags="imp_tag"
+            ))
+            self.peb.create_note(Args(
+                entry_id=shared_dup['data']['id'],
+                content="Should NOT attach to existing Shared_Entry"
+            ))
+            shared_new = self.peb.create_entry(Args(
+                notebook_id=src_shared_nb['data']['id'],
+                title="New_In_Shared_NB",
+                content="Appended entry",
+                tags="imp_tag"
+            ))
+            self.peb.create_note(Args(
+                entry_id=shared_new['data']['id'],
+                content="Appended note",
+                tags="imp_note_tag"
+            ))
+
+            export_file = src_dir / 'payload.json'
+            exp_res = self.peb.export_data(Args(output=str(export_file)))
+            self.assertIn('Data exported to', exp_res['message'])
+
+            # Reset DB and pre-populate destination with colliding ID=1 rows
+            self.peb.db.close()
+            os.remove(self.db_file)
+            self.peb = ProjEB(api_mode=True)
+
+            dest_nb = self.peb.create_notebook(Args(
+                name="Dest_NB", description="Dest desc"
+            ))
+            dest_entry = self.peb.create_entry(Args(
+                notebook_id=dest_nb['data']['id'],
+                title="Dest_Entry",
+                content="Dest body",
+                tags="dest_only_tag"
+            ))
+            self.peb.create_note(Args(
+                entry_id=dest_entry['data']['id'],
+                content="Dest note",
+                tags="dest_only_tag"
+            ))
+            dest_shared_nb = self.peb.create_notebook(Args(
+                name="Shared_NB", description="Original shared desc"
+            ))
+            dest_shared_entry = self.peb.create_entry(Args(
+                notebook_id=dest_shared_nb['data']['id'],
+                title="Shared_Entry",
+                content="Original shared content",
+                tags="dest_only_tag"
+            ))
+            self.peb.create_note(Args(
+                entry_id=dest_shared_entry['data']['id'],
+                content="Original shared note"
+            ))
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                imp_res = self.peb.import_data(Args(file=str(export_file)))
+            self.assertEqual(imp_res['message'], 'Data imported successfully')
+            self.assertIn('Warning: Skipped duplicate', err.getvalue())
+            self.assertIn('1 entry(ies)', err.getvalue())
+            self.assertIn('1 note(s)', err.getvalue())
+
+            # Verify imported entry got remapped ID and zero dest_only_tag leak
+            imp_nb_row = self.peb.db.get_notebook_by_name("Imported_NB")
+            self.assertIsNotNone(imp_nb_row)
+            imp_entries = self.peb.db.get_entries(notebook_id=imp_nb_row[0])
+            self.assertEqual(len(imp_entries), 1)
+            imp_entry_id = imp_entries[0][0]
+            self.assertNotEqual(imp_entry_id, dest_entry['data']['id'])
+
+            imp_entry_tags = [
+                t[1] for t in self.peb.db.get_entry_tags(imp_entry_id)
+            ]
+            self.assertEqual(imp_entry_tags, ['imp_tag'])
+
+            imp_notes = self.peb.db.get_notes(imp_entry_id)
+            self.assertEqual(len(imp_notes), 1)
+            self.assertEqual(imp_notes[0][2], 'Imported note')
+            imp_note_tags = [
+                t[1] for t in self.peb.db.get_note_tags(imp_notes[0][0])
+            ]
+            self.assertEqual(imp_note_tags, ['imp_note_tag'])
+
+            self.assertEqual(
+                len(self.peb.db.get_attachments(entry_id=imp_entry_id)), 1
+            )
+            self.assertEqual(
+                len(self.peb.db.get_attachments(note_id=imp_notes[0][0])), 1
+            )
+
+            # Verify existing Shared_NB and Shared_Entry untouched; new appended
+            shared_nb_row = self.peb.db.get_notebook_by_name("Shared_NB")
+            self.assertEqual(shared_nb_row[2], "Original shared desc")
+            shared_e_row = self.peb.db.get_entry_by_title(
+                shared_nb_row[0], "Shared_Entry"
+            )
+            self.assertEqual(shared_e_row[3], "Original shared content")
+            shared_e_notes = self.peb.db.get_notes(shared_e_row[0])
+            self.assertEqual(
+                [n[2] for n in shared_e_notes], ["Original shared note"]
+            )
+            new_in_shared = self.peb.db.get_entry_by_title(
+                shared_nb_row[0], "New_In_Shared_NB"
+            )
+            self.assertIsNotNone(new_in_shared)
+            self.assertEqual(
+                [n[2] for n in self.peb.db.get_notes(new_in_shared[0])],
+                ["Appended note"]
+            )
+
+            # Re-importing the exact same file is a 100% idempotent no-op
+            before_second = self.peb.db.get_export_data()
+            err2 = io.StringIO()
+            with contextlib.redirect_stderr(err2):
+                imp_res2 = self.peb.import_data(Args(file=str(export_file)))
+            self.assertEqual(imp_res2['message'], 'Data imported successfully')
+            self.assertIn('Warning: Skipped duplicate', err2.getvalue())
+            self.assertIn('2 attachment(s)', err2.getvalue())
+            self.assertEqual(self.peb.db.get_export_data(), before_second)
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_export_custom_output_and_invalid_output_paths(self):
+        """Test export --output path and deterministic rejection of invalid paths."""
+        self.peb.create_notebook(Args(name="CustomOutNB", description="d"))
+        custom_out = self.base_dir / 'custom_export.json'
+        before_default = set(self.dirs['exports'].iterdir())
+
+        res = self.peb.export_data(Args(output=str(custom_out)))
+        self.assertEqual(res['message'], f"Data exported to {custom_out}")
+        self.assertTrue(custom_out.is_file())
+        self.assertEqual(set(self.dirs['exports'].iterdir()), before_default)
+
+        # Invalid output paths
+        empty_res = self.peb.export_data(Args(output="   "))
+        self.assertIn("Export failed", empty_res['message'])
+        self.assertIn("cannot be empty", empty_res['message'])
+
+        dir_res = self.peb.export_data(Args(output=str(self.dirs['exports'])))
+        self.assertIn("Export failed", dir_res['message'])
+        self.assertIn("is a directory", dir_res['message'])
+
+        db_res = self.peb.export_data(Args(output=str(self.db_file)))
+        self.assertIn("Export failed", db_res['message'])
+        self.assertIn("cannot overwrite active database", db_res['message'])
+
+        missing_parent = self.base_dir / 'no_such_dir' / 'out.json'
+        parent_res = self.peb.export_data(Args(output=str(missing_parent)))
+        self.assertIn("Export failed", parent_res['message'])
+        self.assertIn("not writable", parent_res['message'])
+
+        if custom_out.exists():
+            custom_out.unlink()
+
+    def test_import_legacy_json_and_malformed_payload_rejection(self):
+        """Legacy JSON imports cleanly; malformed payloads fail atomically."""
+        work_dir = self.base_dir / 'import_validation_cases'
+        work_dir.mkdir(exist_ok=True)
+        try:
+            # 1. Legacy export JSON (no entry_tags, note_tags, or attachments)
+            legacy_file = work_dir / 'legacy.json'
+            legacy_payload = {
+                'notebooks': [
+                    [1, 'LegacyNB', 'Legacy desc', '2025-01-01 00:00:00', 'active']
+                ],
+                'entries': [
+                    [1, 1, 'LegacyEntry', 'Body', '2025-01-01 00:01:00']
+                ],
+                'notes': [],
+                'tags': [[1, 'legacy_tag', '']],
+            }
+            legacy_file.write_text(
+                json.dumps(legacy_payload), encoding='utf-8'
+            )
+            legacy_res = self.peb.import_data(Args(file=str(legacy_file)))
+            self.assertEqual(
+                legacy_res['message'], 'Data imported successfully'
+            )
+            self.assertIsNotNone(self.peb.db.get_notebook_by_name('LegacyNB'))
+
+            # 2. Short-arity legacy rows (omitted created_at / description)
+            short_legacy_file = work_dir / 'short_legacy.json'
+            short_legacy_payload = {
+                'notebooks': [[1, 'ShortNB', 'Short desc']],
+                'entries': [[1, 1, 'ShortEntry', 'Short body']],
+                'notes': [[1, 1, 'Short note']],
+                'tags': [[1, 'short_tag']],
+                'entry_tags': [[1, 1]],
+                'note_tags': [[1, 1]],
+            }
+            short_legacy_file.write_text(
+                json.dumps(short_legacy_payload), encoding='utf-8'
+            )
+            short_res = self.peb.import_data(Args(file=str(short_legacy_file)))
+            self.assertEqual(
+                short_res['message'], 'Data imported successfully'
+            )
+            self.assertIsNotNone(self.peb.db.get_notebook_by_name('ShortNB'))
+
+            baseline = self.peb.db.get_export_data()
+
+            # 3. Invalid file argument, NUL byte, and invalid UTF-8 cases
+            bad_utf8 = work_dir / 'bad_utf8.json'
+            bad_utf8.write_bytes(b'\xff\xfe\x00\x80')
+            for bad_args, expected_substr in (
+                (Args(file="  "), "cannot be empty"),
+                (Args(file="bad\x00.json"), "Import failed"),
+                (Args(file=str(work_dir / 'missing.json')), "File not found"),
+                (Args(file=str(work_dir)), "is a directory"),
+                (Args(file=str(bad_utf8)), "Invalid JSON file"),
+            ):
+                res = self.peb.import_data(bad_args)
+                self.assertIn("Import failed", res['message'])
+                self.assertIn(expected_substr, res['message'])
+
+            # 4. Malformed payload cases (must fail with zero DB changes)
+            invalid_cases = [
+                ([], "JSON root must be an object"),
+                ({'entry_tag': []}, "Unknown top-level key(s): entry_tag"),
+                ({'entries': {}}, "'entries' must be a list"),
+                ({'notebooks': [[1, 'OnlyTwo']]}, "Invalid row at 'notebooks[0]'"),
+                (
+                    {'notebooks': [[True, 'BoolID', 'd', '2025-01-01', 'active']]},
+                    "Invalid or duplicate id at 'notebooks[0]'"
+                ),
+                (
+                    {
+                        'notebooks': [
+                            [1, 'NB1', 'd', '2025-01-01', 'active'],
+                            [1, 'NB2', 'd', '2025-01-01', 'active'],
+                        ]
+                    },
+                    "Invalid or duplicate id at 'notebooks[1]'"
+                ),
+                (
+                    {'notebooks': [[1, '  ', 'd', '2025-01-01', 'active']]},
+                    "Invalid 'name' at 'notebooks[0]'"
+                ),
+                (
+                    {'notebooks': [[1, 'BadDesc', 123, '2025-01-01', 'active']]},
+                    "Invalid 'description' at 'notebooks[0]'"
+                ),
+                (
+                    {'notebooks': [[1, 'BadTS', 'd', '  ', 'active']]},
+                    "Invalid 'created_at' at 'notebooks[0]'"
+                ),
+                (
+                    {'notebooks': [[1, 'BadStat', 'd', '2025-01-01', 'deleted']]},
+                    "Invalid status 'deleted'"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 99, 'Orphan', 'c', '2025-01-01']],
+                    },
+                    "Dangling notebook_id=99 at 'entries[0]'"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', ['not-str'], '2025-01-01']],
+                    },
+                    "Invalid 'content' at 'entries[0]'"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', 'c', '2025-01-01']],
+                        'notes': [[1, 77, 'Orphan note', '2025-01-01']],
+                    },
+                    "Dangling entry_id=77 at 'notes[0]'"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', 'c', '2025-01-01']],
+                        'notes': [[1, 1, None, '2025-01-01']],
+                    },
+                    "Invalid 'content' at 'notes[0]'"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', 'c', '2025-01-01']],
+                        'entry_tags': [[1, 55]],
+                    },
+                    "Dangling tag_id=55 at 'entry_tags[0]'"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', 'c', '2025-01-01']],
+                        'notes': [[1, 1, 'N', '2025-01-01']],
+                        'note_tags': [[1, 88]],
+                    },
+                    "Dangling tag_id=88 at 'note_tags[0]'"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', 'c', '2025-01-01']],
+                        'attachments': [
+                            [1, 'a.txt', '../evil.txt', 1, None, '2025-01-01']
+                        ],
+                    },
+                    "Invalid stored_name '../evil.txt'"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', 'c', '2025-01-01']],
+                        'attachments': [
+                            [1, 'a.txt', 'sub\\evil.txt', 1, None, '2025-01-01']
+                        ],
+                    },
+                    "Invalid stored_name 'sub\\evil.txt'"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', 'c', '2025-01-01']],
+                        'attachments': [
+                            [1, 'a.txt', 'ok\x00.txt', 1, None, '2025-01-01']
+                        ],
+                    },
+                    "Invalid stored_name"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', 'c', '2025-01-01']],
+                        'attachments': [
+                            [1, 'a.txt', 'C:evil.txt', 1, None, '2025-01-01']
+                        ],
+                    },
+                    "Invalid stored_name 'C:evil.txt'"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', 'c', '2025-01-01']],
+                        'notes': [[1, 1, 'N', '2025-01-01']],
+                        'attachments': [
+                            [1, 'a.txt', 'ok.txt', 1, 1, '2025-01-01']
+                        ],
+                    },
+                    "must reference exactly one of entry_id or note_id"
+                ),
+                (
+                    {
+                        'notebooks': [[1, 'NB', 'd', '2025-01-01', 'active']],
+                        'entries': [[1, 1, 'E', 'c', '2025-01-01']],
+                        'attachments': [
+                            [1, 'a.txt', 'ok.txt', None, None, '2025-01-01']
+                        ],
+                    },
+                    "must reference exactly one of entry_id or note_id"
+                ),
+            ]
+
+            for idx, (payload, expected_substr) in enumerate(invalid_cases):
+                bad_file = work_dir / f'bad_{idx}.json'
+                bad_file.write_text(json.dumps(payload), encoding='utf-8')
+                res = self.peb.import_data(Args(file=str(bad_file)))
+                self.assertIn(
+                    "Import failed", res['message'], f"Case {idx} failed"
+                )
+                self.assertIn(
+                    expected_substr, res['message'], f"Case {idx} failed"
+                )
+                self.assertEqual(self.peb.db.get_export_data(), baseline)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def test_import_mid_transaction_rollback_and_whitespace_tags(self):
+        """Mid-transaction SQLite error rolls back cleanly; padded tags dedup."""
+        work_dir = self.base_dir / 'import_tx_and_ws'
+        work_dir.mkdir(exist_ok=True)
+        conn = self.peb.db.connect()
+        try:
+            # 1. Trigger a SQLite error during notes insert after nb/entry inserts
+            conn.execute(
+                "CREATE TRIGGER fail_note_insert BEFORE INSERT ON notes "
+                "BEGIN SELECT RAISE(ABORT, 'simulated mid-tx failure'); END;"
+            )
+            conn.commit()
+
+            payload = {
+                'notebooks': [
+                    [1, 'TxRollbackNB', 'd', '2025-01-01 00:00:00', 'active']
+                ],
+                'entries': [
+                    [1, 1, 'TxRollbackEntry', 'body', '2025-01-01 00:01:00']
+                ],
+                'notes': [
+                    [1, 1, 'Trigger fails here', '2025-01-01 00:02:00']
+                ],
+            }
+            tx_file = work_dir / 'tx_fail.json'
+            tx_file.write_text(json.dumps(payload), encoding='utf-8')
+
+            baseline = self.peb.db.get_export_data()
+            res = self.peb.import_data(Args(file=str(tx_file)))
+            self.assertIn("Import failed", res['message'])
+            self.assertIn("simulated mid-tx failure", res['message'])
+            self.assertEqual(self.peb.db.get_export_data(), baseline)
+
+            conn.execute("DROP TRIGGER fail_note_insert")
+            conn.commit()
+
+            # 2. Legacy padded tag in DB + whitespace-variant tags in payload
+            conn.execute(
+                "INSERT INTO tags(name, description) VALUES(?, ?)",
+                (" legacy_pad ", "keep desc")
+            )
+            conn.commit()
+            ws_payload = {
+                'notebooks': [
+                    [1, 'WsTagNB', 'd', '2025-01-01 00:00:00', 'active']
+                ],
+                'entries': [
+                    [1, 1, 'WsTagEntry', 'body', '2025-01-01 00:01:00']
+                ],
+                'tags': [
+                    [1, 'legacy_pad', 'should not overwrite'],
+                    [2, 'dup_ws', 'first'],
+                    [3, ' dup_ws ', 'second'],
+                ],
+                'entry_tags': [[1, 1], [1, 2], [1, 3]],
+            }
+            ws_file = work_dir / 'ws_tags.json'
+            ws_file.write_text(json.dumps(ws_payload), encoding='utf-8')
+
+            ws_res = self.peb.import_data(Args(file=str(ws_file)))
+            self.assertEqual(ws_res['message'], 'Data imported successfully')
+            all_tags = self.peb.db.get_tags()
+            self.assertEqual(len(all_tags), 2)
+            legacy_row = self.peb.db.get_tag_by_name('legacy_pad')
+            self.assertEqual(legacy_row[2], 'keep desc')
+            nb_row = self.peb.db.get_notebook_by_name('WsTagNB')
+            entry_row = self.peb.db.get_entry_by_title(nb_row[0], 'WsTagEntry')
+            self.assertEqual(len(self.peb.db.get_entry_tags(entry_row[0])), 2)
+        finally:
+            conn.execute("DROP TRIGGER IF EXISTS fail_note_insert")
+            conn.commit()
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def test_export_atomic_error_guards_and_readonly_target(self):
+        """Export protects existing files on DB error, read-only target, and NUL paths."""
+        work_dir = self.base_dir / 'export_guards'
+        work_dir.mkdir(exist_ok=True)
+        existing_file = work_dir / 'keep_me.json'
+        ro_file = work_dir / 'readonly_target.json'
+        try:
+            existing_file.write_text('{"preserve": true}', encoding='utf-8')
+            with mock.patch.object(
+                self.peb.db,
+                'get_export_data',
+                side_effect=sqlite3.Error('db read failed')
+            ):
+                db_err_res = self.peb.export_data(
+                    Args(output=str(existing_file))
+                )
+            self.assertIn('Export failed', db_err_res['message'])
+            self.assertIn('db read failed', db_err_res['message'])
+            self.assertEqual(
+                existing_file.read_text(encoding='utf-8'),
+                '{"preserve": true}'
+            )
+
+            ro_file.write_text('{"readonly": true}', encoding='utf-8')
+            os.chmod(str(ro_file), 0o444)
+            ro_res = self.peb.export_data(Args(output=str(ro_file)))
+            self.assertIn('Export failed', ro_res['message'])
+            self.assertIn('not writable', ro_res['message'])
+            self.assertEqual(
+                ro_file.read_text(encoding='utf-8'),
+                '{"readonly": true}'
+            )
+
+            nul_res = self.peb.export_data(Args(output='bad\x00.json'))
+            self.assertIn('Export failed', nul_res['message'])
+
+            # No leftover temp export files
+            leftover = list(work_dir.glob('.projeb_export_*.tmp'))
+            self.assertEqual(leftover, [])
+        finally:
+            if ro_file.exists():
+                try:
+                    os.chmod(str(ro_file), 0o666)
+                except OSError:
+                    pass
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     def test_search_with_tags(self):
         """Test search functionality with tag filtering"""
