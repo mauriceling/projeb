@@ -455,6 +455,13 @@ class ProjEB:
         if err:
             return self._output(f"Failed to create note: {err}", None)
         entry_id = entry[0]
+        notebook = self.db.get_notebook_by_id(entry[1])
+        if notebook is not None and notebook[4] != 'active':
+            return self._output(
+                f"Failed to create note: Notebook '{notebook[1]}' "
+                f"is {notebook[4]}",
+                None
+            )
 
         attachments = self._parse_attachments(args.attachments)
         if attachments:
@@ -574,6 +581,15 @@ class ProjEB:
                 )
 
             export_data = self.db.get_export_data()
+            if (
+                output_arg is not None
+                and export_path.exists()
+                and not getattr(args, 'overwrite', False)
+            ):
+                return self._output(
+                    f"Export failed: Output file '{export_path}' already "
+                    "exists (use --overwrite to replace)"
+                )
             serialized = json.dumps(
                 export_data, indent=2, sort_keys=True, default=str
             )
@@ -653,6 +669,16 @@ class ProjEB:
                     + ", ".join(skipped_parts)
                     + " already present in destination.\n"
                 )
+            att_dir = Path(self.config['attachments']['dir'])
+            missing_att = sum(
+                1 for row in import_data.get('attachments', [])
+                if not (att_dir / row[2]).is_file()
+            )
+            if missing_att:
+                sys.stderr.write(
+                    f"Warning: {missing_att} imported attachment file(s) "
+                    f"not found in {att_dir}.\n"
+                )
             return self._output("Data imported successfully")
         except (ValueError, OSError, sqlite3.Error) as e:
             return self._output(f"Import failed: {e}")
@@ -696,7 +722,7 @@ class ProjEB:
                         if file_path.is_file():
                             rel_path = file_path.relative_to(attachments_dir)
                             backup_zip.write(
-                                file_path,
+                                str(file_path),
                                 f"attachments/{rel_path.as_posix()}"
                             )
             
@@ -709,12 +735,15 @@ class ProjEB:
         db_path = Path(self.config['database']['file'])
         attachments_dir = Path(self.config['attachments']['dir'])
         db_backup_path = None
+        staging_dir = None
+        att_backup_dir = None
         db_closed = False
+        attachments_swapped = False
         try:
             backup_path = Path(args.backup_file)
             if not backup_path.exists():
                 return self._output(f"Backup file not found: {backup_path}")
-                
+
             with zipfile.ZipFile(backup_path, 'r') as backup_zip:
                 db_name = db_path.name
                 if db_name not in backup_zip.namelist():
@@ -724,7 +753,7 @@ class ProjEB:
                     )
 
                 attachments_root = attachments_dir.resolve()
-                attachment_targets = []
+                attachment_entries = []
                 for file_info in backup_zip.filelist:
                     if not file_info.filename.startswith('attachments/'):
                         continue
@@ -750,9 +779,23 @@ class ProjEB:
                             "Restore failed: Invalid attachment path in "
                             f"backup: {file_info.filename}"
                         )
-                    attachment_targets.append((file_info, target))
+                    attachment_entries.append((file_info, rel_path))
 
-                # Close current DB only after archive validation succeeds
+                # Stage attachments before mutating the live attachments dir
+                staging_dir = attachments_dir.with_name(
+                    f"{attachments_dir.name}.restore_tmp"
+                )
+                if staging_dir.exists():
+                    shutil.rmtree(str(staging_dir))
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                for file_info, rel_path in attachment_entries:
+                    staged_target = staging_dir / rel_path
+                    staged_target.parent.mkdir(parents=True, exist_ok=True)
+                    with backup_zip.open(file_info, 'r') as src:
+                        with open(staged_target, 'wb') as dst:
+                            shutil.copyfileobj(src, dst)
+
+                # Close current DB only after archive & staging succeed
                 if self.db is not None:
                     self.db.close()
                     db_closed = True
@@ -765,15 +808,19 @@ class ProjEB:
                     shutil.copy2(str(db_path), str(db_backup_path))
 
                 # Extract database
-                backup_zip.extract(db_name, db_path.parent)
+                backup_zip.extract(db_name, str(db_path.parent))
 
-                # Extract attachments into configured attachments directory
-                attachments_dir.mkdir(parents=True, exist_ok=True)
-                for file_info, target in attachment_targets:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with backup_zip.open(file_info, 'r') as src:
-                        with open(target, 'wb') as dst:
-                            shutil.copyfileobj(src, dst)
+                # Swap staged attachments into configured attachments dir
+                if attachments_dir.exists():
+                    att_backup_dir = attachments_dir.with_name(
+                        f"{attachments_dir.name}.restore_bak"
+                    )
+                    if att_backup_dir.exists():
+                        shutil.rmtree(str(att_backup_dir))
+                    os.replace(str(attachments_dir), str(att_backup_dir))
+                os.replace(str(staging_dir), str(attachments_dir))
+                staging_dir = None
+                attachments_swapped = True
 
                 # Reconnect to database
                 self.db = Database(
@@ -784,7 +831,22 @@ class ProjEB:
                     raise RuntimeError("Database connection failed")
 
             return self._output("Restore completed successfully")
-        except Exception as e:
+        except (
+            zipfile.BadZipFile,
+            sqlite3.Error,
+            OSError,
+            RuntimeError,
+            ValueError,
+        ) as e:
+            if attachments_swapped:
+                try:
+                    if attachments_dir.exists():
+                        shutil.rmtree(str(attachments_dir), ignore_errors=True)
+                    if att_backup_dir is not None and att_backup_dir.exists():
+                        os.replace(str(att_backup_dir), str(attachments_dir))
+                        att_backup_dir = None
+                except OSError:
+                    pass
             if db_closed:
                 if db_backup_path is not None and db_backup_path.exists():
                     try:
@@ -797,15 +859,27 @@ class ProjEB:
                         attachments_dir=str(attachments_dir)
                     )
                     self.db.connect()
-                except Exception:
+                except (sqlite3.Error, OSError, RuntimeError):
                     pass
             return self._output(f"Restore failed: {str(e)}")
         finally:
             if db_backup_path is not None and db_backup_path.exists():
                 try:
+                    os.chmod(str(db_backup_path), 0o666)
+                except OSError:
+                    pass
+                try:
                     db_backup_path.unlink()
                 except OSError:
                     pass
+            for cleanup_dir in (staging_dir, att_backup_dir):
+                if cleanup_dir is not None and cleanup_dir.exists():
+                    for item in cleanup_dir.rglob('*'):
+                        try:
+                            os.chmod(str(item), 0o666)
+                        except OSError:
+                            pass
+                    shutil.rmtree(str(cleanup_dir), ignore_errors=True)
 
     def list_tags(self, args):
         """List all tags"""
@@ -1084,6 +1158,11 @@ def main():
     # Export/Import
     export_parser = subparsers.add_parser('export', help='Export data')
     export_parser.add_argument('--output', help='Output file path')
+    export_parser.add_argument(
+        '--overwrite',
+        action='store_true',
+        help='Overwrite output file if it already exists'
+    )
     import_parser = subparsers.add_parser('import', help='Import data')
     import_parser.add_argument('--file', required=True, help='Import file path')
 

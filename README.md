@@ -8,53 +8,51 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 
 ### Notebook Management
 - Create and manage multiple notebooks
-- Add descriptions and status (active/archived)
+- Add descriptions and status (`active` / `archived`)
 - Unique naming with timestamps
-- List all notebooks
-- Archive/activate notebooks
+- List, rename, and archive/activate notebooks
 
 ### Entry Management
-- Create entries within notebooks
+- Create entries within active notebooks
 - Add text content and attachments
 - Tag entries for organization
 - Unique titles within each notebook
+- List entries filtered by notebook or tag
 - Search by title, content, or tags
 
 ### Note Management
-- Add notes to existing entries
+- Add notes to existing entries (by `--entry-id` or `--notebook`/`--notebook-id` + `--entry`)
 - Support for text content and attachments
 - Tag-based organization
 - Chronological tracking
 
 ### Tag System
-- Create and manage tags
-- Tag merging capability
-- Apply tags to entries and notes
-- Search by tags
-- Rename and merge tags
+- Create, list, rename, delete, and merge tags
+- Apply and remove tags on entries and notes
+- Search entries and notes by tag name or ID
 
 ### File Management
 - Secure attachment handling
-- Automatic file renaming
-- Original filename preservation
+- Automatic UUID-based file renaming on storage
+- Original filename preservation in SQLite metadata
 - Organized storage structure
 
 ### Search Capabilities
-- Full-text search across entries and notes
-- Tag-based filtering
-- Combined search queries
+- Full-text search across both entries and notes
+- Tag-based filtering (including note-only tags)
+- Combined query and tag filters
 
 ### Data Management
-- Export functionality (JSON format)
-- Import capability
-- Backup and restore features
+- Lossless JSON export (default timestamped file or custom `--output` path)
+- Atomic JSON import with relationship remapping
+- ZIP backup and restore (database + attachments)
 - Data integrity protection
 
 ## Installation
 
 1. Clone the repository:
 ```bash
-git clone https://github.com/yourusername/projeb.git
+git clone https://github.com/mauriceling/projeb.git
 cd projeb
 ```
 
@@ -65,7 +63,7 @@ pip install -r requirements.txt
 
 ## Configuration
 
-The system uses `configuration.ini` for settings:
+The system reads `configuration.ini` by default. You can point ProjEB to an alternate configuration file by setting the `PROJEB_CONFIG` environment variable.
 
 ```ini
 [database]
@@ -85,34 +83,71 @@ dir = exports
 
 ### Basic Operations
 
-1. Initialize the system:
+1. Show help or version:
+```bash
+python peb.py help
+python peb.py version
+```
+
+2. Initialize the database and configured directories:
 ```bash
 python peb.py init
 ```
 
-2. Create a notebook:
+### Notebook Management
+
+1. Create notebooks:
 ```bash
 python peb.py create-notebook --name "Lab Work 2025" --description "Laboratory experiments"
+python peb.py create-notebook --name "Archive Scratch" --description "Temporary notebook"
 ```
 
-3. Create an entry:
+2. List notebooks:
+```bash
+python peb.py list-notebooks
+```
+
+3. Rename a notebook (`--notebook-id <int>` is also supported):
+```bash
+python peb.py rename-notebook --notebook "Archive Scratch" --new-name "Archived Work 2024"
+```
+
+4. Archive or re-activate a notebook:
+```bash
+python peb.py set-notebook-status --notebook "Archived Work 2024" --status archived
+python peb.py set-notebook-status --notebook "Archived Work 2024" --status active
+```
+
+### Entry Management
+
+Entries can be added to `active` notebooks using `--notebook <name>` or `--notebook-id <int>`.
+
+1. Create an entry with content and tags:
 ```bash
 python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 001" --content "Initial setup" --tags "setup,test"
 ```
 
-4. Add attachments:
+2. Create an entry with attachments:
 ```bash
-python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 002" --attachments "data.csv,results.png"
+python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 002" --content "Results analysis" --attachments "data.csv,results.png" --tags "validation,analysis"
+```
+
+3. List entries (optionally filtered by notebook and/or tag):
+```bash
+python peb.py list-entries --notebook "Lab Work 2025"
+python peb.py list-entries --notebook "Lab Work 2025" --tag "analysis"
 ```
 
 ### Note Management
 
+Notes can target an entry via `--notebook` (or `--notebook-id`) + `--entry`, or directly via `--entry-id <int>`, with optional `--attachments` and `--tags`.
+
 1. Add a note to an entry:
 ```bash
-python peb.py create-note --notebook "Lab Work 2025" --entry "Experiment 001" --content "Updated protocol"
+python peb.py create-note --notebook "Lab Work 2025" --entry "Experiment 001" --content "Updated protocol" --tags "protocol"
 ```
 
-2. List notes:
+2. List notes for an entry:
 ```bash
 python peb.py list-notes --notebook "Lab Work 2025" --entry "Experiment 001"
 ```
@@ -124,49 +159,68 @@ python peb.py list-notes --notebook "Lab Work 2025" --entry "Experiment 001"
 python peb.py list-tags
 ```
 
-2. Rename a tag:
+2. Add, remove, and delete tags (`add-tag` and `remove-tag` also support `--entry-id <int>` and `--note-id <int>`):
+```bash
+python peb.py add-tag --notebook "Lab Work 2025" --entry "Experiment 001" --tag "draft"
+python peb.py remove-tag --notebook "Lab Work 2025" --entry "Experiment 001" --tag "draft"
+python peb.py delete-tag --tag "draft"
+```
+
+3. Rename a tag:
 ```bash
 python peb.py rename-tag --old-tag "setup" --new-tag "initialization"
 ```
 
-3. Merge tags:
+4. Merge tags:
 ```bash
 python peb.py merge-tags --tags "test,validation" --new-tag "verification"
 ```
 
 ### Search Functions
 
-1. Search entries:
+1. Search across entries and notes:
 ```bash
 python peb.py search --query "protocol"
 ```
 
-2. Search with tag filter:
+2. Search with a tag filter:
 ```bash
-python peb.py search --query "results" --tag "analysis"
+python peb.py search --query "Results" --tag "analysis"
 ```
 
 ### Data Management
 
-1. Export data:
+1. Export data to JSON (into the configured `[export] dir`, or a custom `--output` path; pass `--overwrite` to replace an existing file):
 ```bash
-python peb.py export --format json --output "export_data.json"
+python peb.py export
+python peb.py export --output "export_data.json"
 ```
 
-2. Create backup:
+2. Import data from a JSON export:
 ```bash
-python peb.py backup --output "projeb_backup.zip"
+python peb.py import --file "export_data.json"
 ```
 
-3. Restore from backup:
+3. Create a ZIP backup (saved into the configured `[backup] dir`):
 ```bash
-python peb.py restore --backup-file "projeb_backup.zip"
+python peb.py backup
+```
+
+4. Restore from a ZIP backup:
+```bash
+python peb.py restore --backup-file "backups/backup_20250401_120000.zip"
 ```
 
 ## Sample Workflow
 
-A batch file (`use_peb.bat`) is provided with sample commands demonstrating typical workflow:
+A Windows batch script (`use_peb.bat`) supports two modes:
 
+1. **CLI wrapper mode** — pass any ProjEB command and arguments to forward directly to `python peb.py` and exit with its status code:
+```bash
+use_peb.bat list-notebooks
+```
+
+2. **Sample workflow mode** — run with no arguments to execute the built-in demonstration workflow (uses an isolated temporary directory automatically when `PROJEB_CONFIG` is not set):
 ```bash
 use_peb.bat
 ```
@@ -175,17 +229,16 @@ use_peb.bat
 
 ProjEB can run in two modes:
 - CLI mode (default): Results displayed on screen
-- API mode: Results returned programmatically
+- API mode: Returns `{"message": ..., "data": ...}` when called programmatically (`ProjEB(api_mode=True)`), and exits `0` on success (`data is not None`) or `1` on failure when invoked from the CLI:
 ```bash
 python peb.py --api <command>
 ```
 
 ## Testing
 
-Run the test suite:
+Run the test suite using Python's built-in `unittest` runner:
 ```bash
-python -m pytest test_peb.py
-python -m pytest test_use_peb.py
+python -m unittest discover -v -s . -p "test_*.py"
 ```
 
 ## Project Structure
@@ -196,16 +249,16 @@ projeb/
 ├── database.py         # Database operations
 ├── configuration.ini   # Configuration file
 ├── requirements.txt    # Dependencies
-├── use_peb.bat        # Sample commands
-├── test_peb.py        # Unit tests
-└── test_use_peb.py    # Integration tests
+├── use_peb.bat         # Windows CLI wrapper and sample workflow
+├── test_peb.py         # Unit tests
+└── test_use_peb.py     # CLI and batch integration tests
 ```
 
 ## Requirements
 
 - Python 3.6 or later
-- SQLite3
-- Dependencies listed in requirements.txt
+- SQLite3 (Python Standard Library)
+- Dependencies listed in `requirements.txt` (`tabulate==0.9.0`)
 
 ## Contributing
 
@@ -217,7 +270,7 @@ projeb/
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+This project is licensed under the GNU General Public License v3.0 (GPL-3.0) - see the LICENSE file for details.
 
 ## Acknowledgments
 
