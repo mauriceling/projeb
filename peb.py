@@ -17,7 +17,10 @@ class ProjEB:
         self.db = None
         self.config = self._load_config()
         try:
-            self.db = Database(self.config['database']['file'])
+            self.db = Database(
+                self.config['database']['file'],
+                attachments_dir=self.config['attachments']['dir']
+            )
             # Verify database connection works
             if not self.db.connect():
                 raise RuntimeError("Database connection failed")
@@ -132,6 +135,20 @@ class ProjEB:
                 failed.append(tag_name)
         return failed
 
+    def _parse_attachments(self, attachments_csv):
+        """Parse comma-separated attachment paths, stripping whitespace."""
+        if not attachments_csv:
+            return None
+        paths = [p.strip() for p in str(attachments_csv).split(',') if p.strip()]
+        return paths if paths else None
+
+    def _find_missing_attachment(self, attachments):
+        """Return the first attachment path that is not an existing file."""
+        for attachment in attachments:
+            if not Path(attachment).is_file():
+                return attachment
+        return None
+
     def create_entry(self, args):
         """Create a new entry in a notebook"""
         notebook_id = None
@@ -151,16 +168,16 @@ class ProjEB:
         if not notebook_id:
             return self._output(f"Failed to create entry: Notebook not found", None)
         
-        attachments = args.attachments.split(',') if args.attachments else None
+        attachments = self._parse_attachments(args.attachments)
         
-        # Verify attachments exist if specified
+        # Verify attachments exist before writing to the database
         if attachments:
-            for attachment in attachments:
-                if not Path(attachment).exists():
-                    return self._output(
-                        f"Failed to create entry: Attachment not found: {attachment}",
-                        None
-                    )
+            missing = self._find_missing_attachment(attachments)
+            if missing is not None:
+                return self._output(
+                    f"Failed to create entry: Attachment not found: {missing}",
+                    None
+                )
         
         # Create entry
         entry_id = self.db.create_entry(
@@ -227,7 +244,19 @@ class ProjEB:
 
     def create_note(self, args):
         """Create a new note for an entry"""
-        attachments = args.attachments.split(',') if args.attachments else None
+        if not self.db.get_entry_by_id(args.entry_id):
+            return self._output(
+                f"Failed to create note: Entry ID {args.entry_id} not found",
+                None
+            )
+        attachments = self._parse_attachments(args.attachments)
+        if attachments:
+            missing = self._find_missing_attachment(attachments)
+            if missing is not None:
+                return self._output(
+                    f"Failed to create note: Attachment not found: {missing}",
+                    None
+                )
         note_id = self.db.create_note(args.entry_id, args.content, attachments)
         
         failed_tags = []
@@ -390,7 +419,10 @@ class ProjEB:
                     for file_path in attachments_dir.rglob('*'):
                         if file_path.is_file():
                             rel_path = file_path.relative_to(attachments_dir)
-                            backup_zip.write(file_path, f"attachments/{rel_path}")
+                            backup_zip.write(
+                                file_path,
+                                f"attachments/{rel_path.as_posix()}"
+                            )
             
             return self._output(f"Backup created at {backup_path}")
         except (PermissionError, OSError) as e:
@@ -398,37 +430,106 @@ class ProjEB:
 
     def restore(self, args):
         """Restore ELN from backup"""
+        db_path = Path(self.config['database']['file'])
+        attachments_dir = Path(self.config['attachments']['dir'])
+        db_backup_path = None
+        db_closed = False
         try:
             backup_path = Path(args.backup_file)
             if not backup_path.exists():
                 return self._output(f"Backup file not found: {backup_path}")
                 
             with zipfile.ZipFile(backup_path, 'r') as backup_zip:
-                # Close current database connection
+                db_name = db_path.name
+                if db_name not in backup_zip.namelist():
+                    return self._output(
+                        "Restore failed: Database file "
+                        f"'{db_name}' not found in backup"
+                    )
+
+                attachments_root = attachments_dir.resolve()
+                attachment_targets = []
+                for file_info in backup_zip.filelist:
+                    if not file_info.filename.startswith('attachments/'):
+                        continue
+                    if file_info.filename.endswith('/'):
+                        continue
+                    rel = file_info.filename[len('attachments/'):]
+                    rel_path = Path(rel)
+                    if (
+                        not rel
+                        or rel_path.is_absolute()
+                        or rel_path.drive
+                        or '..' in rel_path.parts
+                    ):
+                        return self._output(
+                            "Restore failed: Invalid attachment path in "
+                            f"backup: {file_info.filename}"
+                        )
+                    target = (attachments_root / rel_path).resolve()
+                    try:
+                        target.relative_to(attachments_root)
+                    except ValueError:
+                        return self._output(
+                            "Restore failed: Invalid attachment path in "
+                            f"backup: {file_info.filename}"
+                        )
+                    attachment_targets.append((file_info, target))
+
+                # Close current DB only after archive validation succeeds
                 if self.db is not None:
                     self.db.close()
-                
-                # Get database path
-                db_path = Path(self.config['database']['file'])
-                db_name = db_path.name
-                
+                    db_closed = True
+
+                # Snapshot existing DB so a mid-restore failure can roll back
+                if db_path.exists():
+                    db_backup_path = db_path.with_name(
+                        f"{db_path.name}.restore_bak"
+                    )
+                    shutil.copy2(str(db_path), str(db_backup_path))
+
                 # Extract database
                 backup_zip.extract(db_name, db_path.parent)
-                
-                # Extract attachments
-                attachments_dir = Path(self.config['attachments']['dir'])
-                for file_info in backup_zip.filelist:
-                    if file_info.filename.startswith('attachments/'):
-                        backup_zip.extract(file_info.filename, attachments_dir.parent)
-                
+
+                # Extract attachments into configured attachments directory
+                attachments_dir.mkdir(parents=True, exist_ok=True)
+                for file_info, target in attachment_targets:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with backup_zip.open(file_info, 'r') as src:
+                        with open(target, 'wb') as dst:
+                            shutil.copyfileobj(src, dst)
+
                 # Reconnect to database
-                self.db = Database(str(db_path))
+                self.db = Database(
+                    str(db_path),
+                    attachments_dir=str(attachments_dir)
+                )
                 if not self.db.connect():
                     raise RuntimeError("Database connection failed")
-                
+
             return self._output("Restore completed successfully")
         except Exception as e:
+            if db_closed:
+                if db_backup_path is not None and db_backup_path.exists():
+                    try:
+                        shutil.copy2(str(db_backup_path), str(db_path))
+                    except OSError:
+                        pass
+                try:
+                    self.db = Database(
+                        str(db_path),
+                        attachments_dir=str(attachments_dir)
+                    )
+                    self.db.connect()
+                except Exception:
+                    pass
             return self._output(f"Restore failed: {str(e)}")
+        finally:
+            if db_backup_path is not None and db_backup_path.exists():
+                try:
+                    db_backup_path.unlink()
+                except OSError:
+                    pass
 
     def list_tags(self, args):
         """List all tags"""

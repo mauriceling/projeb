@@ -1,9 +1,11 @@
 import unittest
+from unittest import mock
 import os
 import json
 import sqlite3
 import tempfile
 import shutil
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from database import Database
@@ -1349,6 +1351,507 @@ dir = {str(self.dirs['exports'])}
         self.peb.db.close()
         self.peb = None
         self.assertIsNone(self.peb)
+
+    def test_entry_attachment_physical_copy(self):
+        """Entry attachments are copied into storage with UUID names and intact bytes."""
+        src_dir = self.base_dir / 'src_entry_copy'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            src_file = src_dir / 'sample.bin'
+            payload = b'\x00\x01\x02ProjEB-binary-data\xff\xfe'
+            src_file.write_bytes(payload)
+
+            nb = self.peb.create_notebook(Args(name='NB_EntryCopy', description='d'))
+            entry = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='Binary Entry',
+                content='body',
+                attachments=str(src_file)
+            ))
+            self.assertIsNotNone(entry['data'])
+
+            rows = self.peb.db.get_attachments(entry_id=entry['data']['id'])
+            self.assertEqual(len(rows), 1)
+            original_name, stored_name = rows[0][1], rows[0][2]
+            self.assertEqual(original_name, 'sample.bin')
+            self.assertRegex(stored_name, r'^[0-9a-f-]{36}\.bin$')
+
+            stored_path = self.dirs['attachments'] / stored_name
+            self.assertTrue(stored_path.is_file())
+            self.assertEqual(stored_path.read_bytes(), payload)
+            # Source file remains untouched
+            self.assertTrue(src_file.is_file())
+            self.assertEqual(src_file.read_bytes(), payload)
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_note_attachment_physical_copy_and_missing(self):
+        """Note attachments are copied; missing note attachment fails before DB write."""
+        src_dir = self.base_dir / 'src_note_copy'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            src_file = src_dir / 'note_data.txt'
+            src_file.write_text('note attachment body')
+
+            nb = self.peb.create_notebook(Args(name='NB_NoteCopy', description='d'))
+            entry = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='Entry for Note',
+                content='body'
+            ))
+            entry_id = entry['data']['id']
+
+            note = self.peb.create_note(Args(
+                entry_id=entry_id,
+                content='Note with file',
+                attachments=str(src_file)
+            ))
+            self.assertIsNotNone(note['data'])
+            rows = self.peb.db.get_attachments(note_id=note['data']['id'])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][1], 'note_data.txt')
+            stored_path = self.dirs['attachments'] / rows[0][2]
+            self.assertTrue(stored_path.is_file())
+            self.assertEqual(stored_path.read_text(), 'note attachment body')
+
+            notes_before = len(self.peb.db.get_notes(entry_id))
+            bad_note = self.peb.create_note(Args(
+                entry_id=entry_id,
+                content='Should not be saved',
+                attachments=str(src_dir / 'missing.txt')
+            ))
+            self.assertIsNone(bad_note['data'])
+            self.assertIn('Attachment not found', bad_note['message'])
+            self.assertEqual(len(self.peb.db.get_notes(entry_id)), notes_before)
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_attachment_csv_whitespace_and_blank(self):
+        """Whitespace-padded CSV tokens are trimmed; blank CSV adds zero attachments."""
+        src_dir = self.base_dir / 'src_csv'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            file_a = src_dir / 'a.txt'
+            file_b = src_dir / 'b.csv'
+            file_a.write_text('alpha')
+            file_b.write_text('col1,col2\n1,2\n')
+
+            nb = self.peb.create_notebook(Args(name='NB_CSV', description='d'))
+            entry = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='Padded CSV',
+                content='body',
+                attachments=f" {file_a} , {file_b} ,"
+            ))
+            self.assertIsNotNone(entry['data'])
+            rows = self.peb.db.get_attachments(entry_id=entry['data']['id'])
+            self.assertEqual(len(rows), 2)
+            self.assertEqual({r[1] for r in rows}, {'a.txt', 'b.csv'})
+            for r in rows:
+                self.assertTrue((self.dirs['attachments'] / r[2]).is_file())
+
+            blank_entry = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='Blank CSV',
+                content='body',
+                attachments=' ,  , '
+            ))
+            self.assertIsNotNone(blank_entry['data'])
+            self.assertEqual(
+                len(self.peb.db.get_attachments(entry_id=blank_entry['data']['id'])),
+                0
+            )
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_duplicate_attachment_filenames_get_distinct_stored_names(self):
+        """Same original filename from different sources or entries never overwrites."""
+        src_dir = self.base_dir / 'src_dup_names'
+        dir_a = src_dir / 'dirA'
+        dir_b = src_dir / 'dirB'
+        dir_a.mkdir(parents=True, exist_ok=True)
+        dir_b.mkdir(parents=True, exist_ok=True)
+        try:
+            file_a = dir_a / 'data.csv'
+            file_b = dir_b / 'data.csv'
+            file_a.write_text('from_A')
+            file_b.write_text('from_B')
+
+            nb = self.peb.create_notebook(Args(name='NB_DupNames', description='d'))
+            e1 = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='Entry 1',
+                content='c1',
+                attachments=f"{file_a},{file_b}"
+            ))
+            e2 = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='Entry 2',
+                content='c2',
+                attachments=str(file_a)
+            ))
+            rows1 = self.peb.db.get_attachments(entry_id=e1['data']['id'])
+            rows2 = self.peb.db.get_attachments(entry_id=e2['data']['id'])
+            all_rows = rows1 + rows2
+            self.assertEqual(len(all_rows), 3)
+            stored_names = [r[2] for r in all_rows]
+            self.assertEqual(len(set(stored_names)), 3)
+            contents = {
+                (self.dirs['attachments'] / r[2]).read_text()
+                for r in rows1
+            }
+            self.assertEqual(contents, {'from_A', 'from_B'})
+            self.assertEqual(
+                (self.dirs['attachments'] / rows2[0][2]).read_text(),
+                'from_A'
+            )
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_attachment_copy_failure_rolls_back_and_cleans_up(self):
+        """If copying a later attachment fails, DB rolls back and copied files are removed."""
+        src_dir = self.base_dir / 'src_copy_fail'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            f1 = src_dir / 'first.txt'
+            f2 = src_dir / 'second.txt'
+            f1.write_text('one')
+            f2.write_text('two')
+
+            nb = self.peb.create_notebook(Args(name='NB_CopyFail', description='d'))
+            before_files = set(self.dirs['attachments'].iterdir())
+            real_copy2 = shutil.copy2
+            calls = {'count': 0}
+
+            def flaky_copy2(src, dst, *args, **kwargs):
+                calls['count'] += 1
+                if calls['count'] == 2:
+                    raise OSError('simulated disk full')
+                return real_copy2(src, dst, *args, **kwargs)
+
+            with mock.patch('database.shutil.copy2', side_effect=flaky_copy2):
+                res = self.peb.create_entry(Args(
+                    notebook_id=nb['data']['id'],
+                    title='Rollback Entry',
+                    content='body',
+                    attachments=f"{f1},{f2}"
+                ))
+
+            self.assertIsNone(res['data'])
+            self.assertEqual(self.peb.db.get_entries(notebook_id=nb['data']['id']), [])
+            cur = self.peb.db.connect().cursor()
+            cur.execute("SELECT COUNT(*) FROM attachments")
+            self.assertEqual(cur.fetchone()[0], 0)
+            after_files = set(self.dirs['attachments'].iterdir())
+            self.assertEqual(after_files, before_files)
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_attachment_unwritable_dir_fails_cleanly(self):
+        """Pointing attachments_dir beneath a regular file fails cleanly with no DB rows."""
+        src_dir = self.base_dir / 'src_unwritable'
+        src_dir.mkdir(exist_ok=True)
+        blocker = self.base_dir / 'not_a_dir.txt'
+        blocker.write_text('blocker')
+        orig_dir = self.peb.db.attachments_dir
+        try:
+            src_file = src_dir / 'doc.txt'
+            src_file.write_text('hello')
+            nb = self.peb.create_notebook(Args(name='NB_Unwritable', description='d'))
+            self.peb.db.attachments_dir = blocker / 'nested'
+
+            res = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='Unwritable Entry',
+                content='body',
+                attachments=str(src_file)
+            ))
+            self.assertIsNone(res['data'])
+            self.assertEqual(self.peb.db.get_entries(notebook_id=nb['data']['id']), [])
+            cur = self.peb.db.connect().cursor()
+            cur.execute("SELECT COUNT(*) FROM attachments")
+            self.assertEqual(cur.fetchone()[0], 0)
+        finally:
+            self.peb.db.attachments_dir = orig_dir
+            if blocker.exists():
+                blocker.unlink()
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_duplicate_entry_title_does_not_copy_attachments(self):
+        """Duplicate entry title fails before copying any attachment files."""
+        src_dir = self.base_dir / 'src_dup_title'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            src_file = src_dir / 'a.txt'
+            src_file.write_text('payload')
+            nb = self.peb.create_notebook(Args(name='NB_DupTitle', description='d'))
+            first = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='Unique Title',
+                content='body'
+            ))
+            self.assertIsNotNone(first['data'])
+
+            before_files = set(self.dirs['attachments'].iterdir())
+            dup = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='Unique Title',
+                content='body 2',
+                attachments=str(src_file)
+            ))
+            self.assertIsNone(dup['data'])
+            after_files = set(self.dirs['attachments'].iterdir())
+            self.assertEqual(after_files, before_files)
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_backup_restore_attachment_round_trip(self):
+        """Backup and restore preserves DB attachment rows and physical file bytes."""
+        src_dir = self.base_dir / 'src_roundtrip'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            entry_file = src_dir / 'entry_data.bin'
+            note_file = src_dir / 'note_data.txt'
+            entry_bytes = b'\x89PNG\r\n\x1a\nfake-png-bytes'
+            note_bytes = b'note-attachment-round-trip'
+            entry_file.write_bytes(entry_bytes)
+            note_file.write_bytes(note_bytes)
+
+            nb = self.peb.create_notebook(Args(name='NB_RT', description='d'))
+            entry = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='RT Entry',
+                content='body',
+                attachments=str(entry_file)
+            ))
+            note = self.peb.create_note(Args(
+                entry_id=entry['data']['id'],
+                content='RT Note',
+                attachments=str(note_file)
+            ))
+            orig_entry_att = self.peb.db.get_attachments(entry_id=entry['data']['id'])
+            orig_note_att = self.peb.db.get_attachments(note_id=note['data']['id'])
+
+            backup_res = self.peb.backup(Args())
+            self.assertIn('Backup created at', backup_res['message'])
+            backup_path = Path(backup_res['message'].split('Backup created at ')[-1].strip())
+            self.assertTrue(backup_path.is_file())
+
+            # Wipe DB and attachments directory
+            self.peb.db.close()
+            os.remove(self.db_file)
+            shutil.rmtree(self.dirs['attachments'])
+            self.assertFalse(self.db_file.exists())
+            self.assertFalse(self.dirs['attachments'].exists())
+
+            self.peb = ProjEB(api_mode=True)
+            restore_res = self.peb.restore(Args(backup_file=str(backup_path)))
+            self.assertEqual(restore_res['message'], 'Restore completed successfully')
+
+            restored_entry_att = self.peb.db.get_attachments(entry_id=entry['data']['id'])
+            restored_note_att = self.peb.db.get_attachments(note_id=note['data']['id'])
+            self.assertEqual(restored_entry_att, orig_entry_att)
+            self.assertEqual(restored_note_att, orig_note_att)
+
+            self.assertEqual(
+                (self.dirs['attachments'] / restored_entry_att[0][2]).read_bytes(),
+                entry_bytes
+            )
+            self.assertEqual(
+                (self.dirs['attachments'] / restored_note_att[0][2]).read_bytes(),
+                note_bytes
+            )
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_restore_custom_attachments_dir_name(self):
+        """Restore writes attachments into the configured dir even when not named 'attachments'."""
+        custom_root = self.base_dir / 'custom_restore_case'
+        custom_root.mkdir(exist_ok=True)
+        try:
+            custom_db = custom_root / 'custom.db'
+            custom_att = custom_root / 'stored_files'
+            custom_bak = custom_root / 'bak'
+            custom_exp = custom_root / 'exp'
+            custom_ini = custom_root / 'custom.ini'
+            custom_ini.write_text(
+                f"[database]\nfile = {custom_db.absolute()}\n\n"
+                f"[attachments]\ndir = {custom_att.absolute()}\n\n"
+                f"[backup]\ndir = {custom_bak.absolute()}\n\n"
+                f"[export]\ndir = {custom_exp.absolute()}\n"
+            )
+            src_file = custom_root / 'payload.txt'
+            src_file.write_text('custom dir payload')
+
+            self.peb.db.close()
+            os.environ['PROJEB_CONFIG'] = str(custom_ini.absolute())
+            self.peb = ProjEB(api_mode=True)
+
+            nb = self.peb.create_notebook(Args(name='NB_Custom', description='d'))
+            entry = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='Custom Dir Entry',
+                content='body',
+                attachments=str(src_file)
+            ))
+            stored_name = self.peb.db.get_attachments(entry_id=entry['data']['id'])[0][2]
+            self.assertTrue((custom_att / stored_name).is_file())
+
+            backup_res = self.peb.backup(Args())
+            backup_path = Path(backup_res['message'].split('Backup created at ')[-1].strip())
+
+            self.peb.db.close()
+            custom_db.unlink()
+            shutil.rmtree(custom_att)
+
+            self.peb = ProjEB(api_mode=True)
+            restore_res = self.peb.restore(Args(backup_file=str(backup_path)))
+            self.assertEqual(restore_res['message'], 'Restore completed successfully')
+            self.assertTrue((custom_att / stored_name).is_file())
+            self.assertEqual((custom_att / stored_name).read_text(), 'custom dir payload')
+            self.assertFalse((custom_root / 'attachments').exists())
+        finally:
+            if getattr(self, 'peb', None) and getattr(self.peb, 'db', None):
+                self.peb.db.close()
+                self.peb = None
+            shutil.rmtree(custom_root, ignore_errors=True)
+
+    def test_restore_rejects_zip_slip_and_missing_db(self):
+        """Restore rejects zip-slip attachment paths and archives missing the DB."""
+        nb = self.peb.create_notebook(Args(name='NB_Intact', description='keep me'))
+        self.assertIsNotNone(nb['data'])
+
+        # 1. Archive with zip-slip member
+        slip_zip = self.dirs['backups'] / 'zip_slip.zip'
+        outside_file = self.base_dir / 'escaped.txt'
+        with zipfile.ZipFile(slip_zip, 'w') as zf:
+            zf.write(self.db_file, self.db_file.name)
+            zf.writestr('attachments/../escaped.txt', 'malicious')
+
+        slip_res = self.peb.restore(Args(backup_file=str(slip_zip)))
+        self.assertIn('Restore failed', slip_res['message'])
+        self.assertFalse(outside_file.exists())
+        # Existing DB remains open and intact
+        self.assertEqual(len(self.peb.db.get_notebooks()), 1)
+
+        # 2. Archive with Windows drive-relative member
+        if os.name == 'nt':
+            drive_zip = self.dirs['backups'] / 'drive_rel.zip'
+            with zipfile.ZipFile(drive_zip, 'w') as zf:
+                zf.write(self.db_file, self.db_file.name)
+                zf.writestr('attachments/C:escaped.txt', 'malicious')
+            drive_res = self.peb.restore(Args(backup_file=str(drive_zip)))
+            self.assertIn('Restore failed', drive_res['message'])
+            self.assertEqual(len(self.peb.db.get_notebooks()), 1)
+
+        # 3. Archive missing the database file
+        no_db_zip = self.dirs['backups'] / 'no_db.zip'
+        with zipfile.ZipFile(no_db_zip, 'w') as zf:
+            zf.writestr('attachments/orphan.txt', 'hello')
+
+        no_db_res = self.peb.restore(Args(backup_file=str(no_db_zip)))
+        self.assertIn('Restore failed', no_db_res['message'])
+        self.assertEqual(len(self.peb.db.get_notebooks()), 1)
+
+    def test_readonly_attachment_cleaned_up_on_rollback(self):
+        """A read-only attachment copied before a later failure is still cleaned up."""
+        src_dir = self.base_dir / 'src_ro_rollback'
+        src_dir.mkdir(exist_ok=True)
+        f1 = src_dir / 'readonly.txt'
+        f2 = src_dir / 'second.txt'
+        try:
+            f1.write_text('read only content')
+            f2.write_text('second content')
+            os.chmod(str(f1), 0o444)
+
+            nb = self.peb.create_notebook(Args(name='NB_RORollback', description='d'))
+            before_files = set(self.dirs['attachments'].iterdir())
+            real_copy2 = shutil.copy2
+            calls = {'count': 0}
+
+            def flaky_copy2(src, dst, *args, **kwargs):
+                calls['count'] += 1
+                if calls['count'] == 2:
+                    raise OSError('simulated failure on second file')
+                return real_copy2(src, dst, *args, **kwargs)
+
+            with mock.patch('database.shutil.copy2', side_effect=flaky_copy2):
+                res = self.peb.create_entry(Args(
+                    notebook_id=nb['data']['id'],
+                    title='RO Rollback Entry',
+                    content='body',
+                    attachments=f"{f1},{f2}"
+                ))
+
+            self.assertIsNone(res['data'])
+            self.assertEqual(set(self.dirs['attachments'].iterdir()), before_files)
+        finally:
+            if f1.exists():
+                try:
+                    os.chmod(str(f1), 0o666)
+                except OSError:
+                    pass
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_create_note_nonexistent_entry_id_does_not_copy_attachments(self):
+        """create_note rejects a nonexistent entry_id before copying attachments."""
+        src_dir = self.base_dir / 'src_bad_entry_id'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            src_file = src_dir / 'orphan.txt'
+            src_file.write_text('should not be copied')
+            before_files = set(self.dirs['attachments'].iterdir())
+
+            res = self.peb.create_note(Args(
+                entry_id=99999,
+                content='Orphan note',
+                attachments=str(src_file)
+            ))
+            self.assertIsNone(res['data'])
+            self.assertIn('not found', res['message'])
+            self.assertEqual(self.peb.db.get_notes(99999), [])
+            self.assertEqual(set(self.dirs['attachments'].iterdir()), before_files)
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_restore_mid_extraction_failure_preserves_existing_db(self):
+        """If attachment extraction fails mid-restore, the prior DB is restored and usable."""
+        src_dir = self.base_dir / 'src_mid_restore'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            src_file = src_dir / 'att.txt'
+            src_file.write_text('payload')
+            nb1 = self.peb.create_notebook(Args(name='NB_Before', description='d1'))
+            self.peb.create_entry(Args(
+                notebook_id=nb1['data']['id'],
+                title='Before Entry',
+                content='body',
+                attachments=str(src_file)
+            ))
+
+            backup_res = self.peb.backup(Args())
+            backup_path = Path(
+                backup_res['message'].split('Backup created at ')[-1].strip()
+            )
+
+            # Mutate live DB after backup
+            self.peb.create_notebook(Args(name='NB_After', description='d2'))
+            self.assertEqual(len(self.peb.db.get_notebooks()), 2)
+
+            with mock.patch(
+                'peb.shutil.copyfileobj',
+                side_effect=OSError('simulated extraction failure')
+            ):
+                res = self.peb.restore(Args(backup_file=str(backup_path)))
+
+            self.assertIn('Restore failed', res['message'])
+            self.assertFalse(
+                self.db_file.with_name(f"{self.db_file.name}.restore_bak").exists()
+            )
+            names = {nb[1] for nb in self.peb.db.get_notebooks()}
+            self.assertEqual(names, {'NB_Before', 'NB_After'})
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
 
 def make_readonly(path):
     """Make a directory read-only in a cross-platform way"""
