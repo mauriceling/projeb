@@ -12,6 +12,8 @@ import shutil
 import tempfile
 import zipfile
 
+PROJEB_VERSION = "0.1.0"
+
 class ProjEB:
     def __init__(self, api_mode=False):
         self.api_mode = api_mode
@@ -150,24 +152,223 @@ class ProjEB:
                 return attachment
         return None
 
-    def create_entry(self, args):
-        """Create a new entry in a notebook"""
+    def _resolve_notebook(self, notebook_name=None, notebook_id=None):
+        """Resolve a notebook by name and/or ID; return (row, error_msg)."""
+        has_name = notebook_name is not None and str(notebook_name).strip() != ''
+        has_id = notebook_id is not None
+        if not has_name and not has_id:
+            return None, "Must specify --notebook or --notebook-id"
+
+        nb_by_name = None
+        if has_name:
+            nb_by_name = self.db.get_notebook_by_name(str(notebook_name))
+            if nb_by_name is None:
+                return None, f"Notebook '{notebook_name}' not found"
+
+        nb_by_id = None
+        if has_id:
+            nb_by_id = self.db.get_notebook_by_id(notebook_id)
+            if nb_by_id is None:
+                return None, f"Notebook ID {notebook_id} not found"
+
+        if nb_by_name is not None and nb_by_id is not None:
+            if nb_by_name[0] != nb_by_id[0]:
+                return None, "Conflicting --notebook and --notebook-id"
+            return nb_by_name, None
+
+        return (nb_by_name if nb_by_name is not None else nb_by_id), None
+
+    def _resolve_entry(
+        self,
+        entry_id=None,
+        notebook_name=None,
+        notebook_id=None,
+        entry_title=None
+    ):
+        """Resolve an entry by ID or by notebook + title; return (row, err)."""
+        has_id = entry_id is not None
+        has_nb_name = (
+            notebook_name is not None and str(notebook_name).strip() != ''
+        )
+        has_nb_id = notebook_id is not None
+        has_title = (
+            entry_title is not None and str(entry_title).strip() != ''
+        )
+        has_name_parts = has_nb_name or has_nb_id or has_title
+
+        if has_id and has_name_parts:
+            return (
+                None,
+                "Specify either --entry-id or --notebook/--notebook-id "
+                "with --entry, not both"
+            )
+        if has_id:
+            entry = self.db.get_entry_by_id(entry_id)
+            if entry is None:
+                return None, f"Entry ID {entry_id} not found"
+            return entry, None
+
+        if not has_name_parts:
+            return (
+                None,
+                "Must specify --entry-id or both --notebook/--notebook-id "
+                "and --entry"
+            )
+        if not has_title:
+            return None, "--notebook/--notebook-id requires --entry"
+        if not has_nb_name and not has_nb_id:
+            return None, "--entry requires --notebook or --notebook-id"
+
+        notebook, nb_err = self._resolve_notebook(notebook_name, notebook_id)
+        if nb_err:
+            return None, nb_err
+
+        entry = self.db.get_entry_by_title(notebook[0], str(entry_title))
+        if entry is None:
+            return (
+                None,
+                f"Entry '{entry_title}' not found in notebook '{notebook[1]}'"
+            )
+        return entry, None
+
+    def init(self, args):
+        """Initialize the ProjEB database and configured directories."""
+        if not self.db.create_database():
+            return self._output(
+                "Initialization failed: Could not initialize database tables",
+                None
+            )
+        try:
+            self._ensure_directories()
+        except OSError as e:
+            return self._output(f"Initialization failed: {e}", None)
+        data = {
+            'database': str(self.config['database']['file']),
+            'attachments': str(self.config['attachments']['dir']),
+            'backup': str(self.config['backup']['dir']),
+            'export': str(self.config['export']['dir']),
+        }
+        return self._output("ProjEB initialized successfully", data)
+
+    def version(self, args):
+        """Display the ProjEB version."""
+        return self._output(
+            f"ProjEB version {PROJEB_VERSION}",
+            {'version': PROJEB_VERSION}
+        )
+
+    def rename_notebook(self, args):
+        """Rename an existing notebook."""
+        notebook, err = self._resolve_notebook(
+            getattr(args, 'notebook', None),
+            getattr(args, 'notebook_id', None)
+        )
+        if err:
+            return self._output(f"Failed to rename notebook: {err}", None)
+
+        raw_new = getattr(args, 'new_name', None)
+        if raw_new is None or not str(raw_new).strip():
+            return self._output(
+                "Failed to rename notebook: New notebook name cannot be empty",
+                None
+            )
+        new_name = str(raw_new).strip()
+        if self.db.get_notebook_by_name(new_name):
+            return self._output(
+                f"Failed to rename notebook: Notebook '{new_name}' "
+                "already exists",
+                None
+            )
+
+        ok = self.db.rename_notebook(notebook[0], new_name)
+        data = {'id': notebook[0], 'name': new_name} if ok else None
+        return self._output(
+            "Notebook renamed successfully" if ok else "Failed to rename notebook",
+            data
+        )
+
+    def set_notebook_status(self, args):
+        """Set notebook status to 'active' or 'archived'."""
+        notebook, err = self._resolve_notebook(
+            getattr(args, 'notebook', None),
+            getattr(args, 'notebook_id', None)
+        )
+        if err:
+            return self._output(
+                f"Failed to update notebook status: {err}",
+                None
+            )
+
+        status = getattr(args, 'status', None)
+        if status not in ('active', 'archived'):
+            return self._output(
+                f"Failed to update notebook status: Invalid status '{status}' "
+                "(expected 'active' or 'archived')",
+                None
+            )
+
+        ok = self.db.update_notebook_status(notebook[0], status)
+        data = {'id': notebook[0], 'status': status} if ok else None
+        return self._output(
+            f"Notebook '{notebook[1]}' status updated to '{status}'"
+            if ok else "Failed to update notebook status",
+            data
+        )
+
+    def list_entries(self, args):
+        """List entries with optional notebook and tag filters."""
+        nb_name = getattr(args, 'notebook', None)
+        nb_id_arg = getattr(args, 'notebook_id', None)
         notebook_id = None
-        
-        # Handle both notebook name and notebook_id
-        if hasattr(args, 'notebook') and args.notebook:
-            notebook = self.db.get_notebook_by_name(args.notebook)
-            if notebook:
-                notebook_id = notebook[0]  # Get ID from notebook tuple
-        elif hasattr(args, 'notebook_id') and args.notebook_id:
-            # Verify notebook_id exists
-            notebooks = self.db.get_notebooks()
-            if not any(nb[0] == args.notebook_id for nb in notebooks):
-                return self._output(f"Failed to create entry: Notebook ID {args.notebook_id} not found", None)
-            notebook_id = args.notebook_id
-        
-        if not notebook_id:
-            return self._output(f"Failed to create entry: Notebook not found", None)
+        if (nb_name is not None and str(nb_name).strip() != '') or (
+            nb_id_arg is not None
+        ):
+            notebook, err = self._resolve_notebook(nb_name, nb_id_arg)
+            if err:
+                return self._output(f"Failed to list entries: {err}", None)
+            notebook_id = notebook[0]
+
+        tag_id = None
+        tag_arg = getattr(args, 'tag', None)
+        if tag_arg is not None and str(tag_arg).strip() != '':
+            tag_id = self._resolve_tag_id(tag_arg)
+            if tag_id is None:
+                return self._output(
+                    f"Entries (tag not found: {tag_arg}):", []
+                )
+
+        try:
+            entries = self.db.get_entries(
+                notebook_id=notebook_id, tag_id=tag_id
+            )
+        except sqlite3.Error as e:
+            return self._output(f"Failed to list entries: {e}", None)
+        formatted_entries = []
+        for entry in entries:
+            formatted_entries.append({
+                'ID': entry[0],
+                'NotebookID': entry[1],
+                'Title': entry[2],
+                'Content': entry[3],
+                'Created': entry[4]
+            })
+        return self._output("Entries:", formatted_entries)
+
+    def create_entry(self, args):
+        """Create a new entry in an active notebook"""
+        notebook, err = self._resolve_notebook(
+            getattr(args, 'notebook', None),
+            getattr(args, 'notebook_id', None)
+        )
+        if err:
+            return self._output(f"Failed to create entry: {err}", None)
+
+        if notebook[4] != 'active':
+            return self._output(
+                f"Failed to create entry: Notebook '{notebook[1]}' is archived",
+                None
+            )
+        notebook_id = notebook[0]
         
         attachments = self._parse_attachments(args.attachments)
         
@@ -245,11 +446,16 @@ class ProjEB:
 
     def create_note(self, args):
         """Create a new note for an entry"""
-        if not self.db.get_entry_by_id(args.entry_id):
-            return self._output(
-                f"Failed to create note: Entry ID {args.entry_id} not found",
-                None
-            )
+        entry, err = self._resolve_entry(
+            getattr(args, 'entry_id', None),
+            getattr(args, 'notebook', None),
+            getattr(args, 'notebook_id', None),
+            getattr(args, 'entry', None)
+        )
+        if err:
+            return self._output(f"Failed to create note: {err}", None)
+        entry_id = entry[0]
+
         attachments = self._parse_attachments(args.attachments)
         if attachments:
             missing = self._find_missing_attachment(attachments)
@@ -258,7 +464,7 @@ class ProjEB:
                     f"Failed to create note: Attachment not found: {missing}",
                     None
                 )
-        note_id = self.db.create_note(args.entry_id, args.content, attachments)
+        note_id = self.db.create_note(entry_id, args.content, attachments)
         
         failed_tags = []
         if note_id and args.tags:
@@ -279,13 +485,22 @@ class ProjEB:
 
     def list_notes(self, args):
         """List notes for an entry"""
-        notes = self.db.get_notes(args.entry_id)
+        entry, err = self._resolve_entry(
+            getattr(args, 'entry_id', None),
+            getattr(args, 'notebook', None),
+            getattr(args, 'notebook_id', None),
+            getattr(args, 'entry', None)
+        )
+        if err:
+            return self._output(f"Failed to list notes: {err}", None)
+        notes = self.db.get_notes(entry[0])
         formatted_notes = []
         for note in notes:
             formatted_notes.append({
                 'ID': note[0],
-                'Content': note[1],
-                'Created': note[2]
+                'EntryID': note[1],
+                'Content': note[2],
+                'Created': note[3]
             })
         return self._output("Notes:", formatted_notes)
 
@@ -296,12 +511,17 @@ class ProjEB:
             tag_id = self._resolve_tag_id(args.tag)
             if tag_id is None:
                 return self._output(f"Search results (tag not found: {args.tag}):", [])
-        results = self.db.search(args.query, tag_id)
+        try:
+            results = self.db.search(args.query, tag_id)
+        except sqlite3.Error as e:
+            return self._output(f"Search failed: {e}", None)
         formatted_results = []
         for result in results:
             formatted_results.append({
                 'ID': result[0],
+                'Type': result[5],
                 'NotebookID': result[1],
+                'EntryID': result[6],
                 'Title': result[2],
                 'Content': result[3],
                 'Created': result[4]
@@ -599,10 +819,179 @@ class ProjEB:
             })
         return self._output("Tags:", formatted_tags)
 
+    def rename_tag(self, args):
+        """Rename an existing tag."""
+        old_tag = getattr(args, 'old_tag', None)
+        tag_id = self._resolve_tag_id(old_tag)
+        if tag_id is None:
+            return self._output(
+                f"Failed to rename tag: Tag '{old_tag}' not found",
+                None
+            )
+        raw_new = getattr(args, 'new_tag', None)
+        if raw_new is None or not str(raw_new).strip():
+            return self._output(
+                "Failed to rename tag: New tag name cannot be empty",
+                None
+            )
+        new_name = str(raw_new).strip()
+        if self.db.get_tag_by_name(new_name):
+            return self._output(
+                f"Failed to rename tag: Tag '{new_name}' already exists",
+                None
+            )
+        ok = self.db.rename_tag(tag_id, new_name)
+        data = {'id': tag_id, 'name': new_name} if ok else None
+        return self._output(
+            "Tag renamed successfully" if ok else "Failed to rename tag",
+            data
+        )
+
+    def delete_tag(self, args):
+        """Delete an existing tag and its associations."""
+        tag_arg = getattr(args, 'tag', None)
+        tag_id = self._resolve_tag_id(tag_arg)
+        if tag_id is None:
+            return self._output(
+                f"Failed to delete tag: Tag '{tag_arg}' not found",
+                None
+            )
+        ok = self.db.delete_tag(tag_id)
+        data = {'id': tag_id} if ok else None
+        return self._output(
+            "Tag deleted successfully" if ok else "Failed to delete tag",
+            data
+        )
+
+    def add_tag(self, args):
+        """Add a tag to an entry or note."""
+        raw_tag = getattr(args, 'tag', None)
+        if raw_tag is None or not str(raw_tag).strip():
+            return self._output(
+                "Failed to add tag: Tag name cannot be empty",
+                None
+            )
+        tag_name = str(raw_tag).strip()
+
+        note_id = getattr(args, 'note_id', None)
+        entry_id_arg = getattr(args, 'entry_id', None)
+        nb_name = getattr(args, 'notebook', None)
+        nb_id = getattr(args, 'notebook_id', None)
+        entry_title = getattr(args, 'entry', None)
+        has_entry_args = (
+            entry_id_arg is not None
+            or (nb_name is not None and str(nb_name).strip() != '')
+            or nb_id is not None
+            or (entry_title is not None and str(entry_title).strip() != '')
+        )
+
+        if note_id is not None and has_entry_args:
+            return self._output(
+                "Failed to add tag: Specify either an entry target "
+                "or --note-id, not both",
+                None
+            )
+
+        if note_id is not None:
+            if self.db.get_note_by_id(note_id) is None:
+                return self._output(
+                    f"Failed to add tag: Note ID {note_id} not found",
+                    None
+                )
+            tag_id = self.db.create_tag(tag_name)
+            ok = bool(tag_id) and self.db.add_tag_to_note(note_id, tag_id)
+            data = {'tag_id': tag_id, 'note_id': note_id} if ok else None
+            return self._output(
+                "Tag added successfully" if ok else "Failed to add tag",
+                data
+            )
+
+        entry, err = self._resolve_entry(
+            entry_id_arg, nb_name, nb_id, entry_title
+        )
+        if err:
+            return self._output(f"Failed to add tag: {err}", None)
+        tag_id = self.db.create_tag(tag_name)
+        ok = bool(tag_id) and self.db.add_tag_to_entry(entry[0], tag_id)
+        data = {'tag_id': tag_id, 'entry_id': entry[0]} if ok else None
+        return self._output(
+            "Tag added successfully" if ok else "Failed to add tag",
+            data
+        )
+
+    def remove_tag(self, args):
+        """Remove a tag link from an entry or note."""
+        tag_arg = getattr(args, 'tag', None)
+        tag_id = self._resolve_tag_id(tag_arg)
+        if tag_id is None:
+            return self._output(
+                f"Failed to remove tag: Tag '{tag_arg}' not found",
+                None
+            )
+
+        note_id = getattr(args, 'note_id', None)
+        entry_id_arg = getattr(args, 'entry_id', None)
+        nb_name = getattr(args, 'notebook', None)
+        nb_id = getattr(args, 'notebook_id', None)
+        entry_title = getattr(args, 'entry', None)
+        has_entry_args = (
+            entry_id_arg is not None
+            or (nb_name is not None and str(nb_name).strip() != '')
+            or nb_id is not None
+            or (entry_title is not None and str(entry_title).strip() != '')
+        )
+
+        if note_id is not None and has_entry_args:
+            return self._output(
+                "Failed to remove tag: Specify either an entry target "
+                "or --note-id, not both",
+                None
+            )
+
+        if note_id is not None:
+            if self.db.get_note_by_id(note_id) is None:
+                return self._output(
+                    f"Failed to remove tag: Note ID {note_id} not found",
+                    None
+                )
+            ok = self.db.remove_tag_from_note(note_id, tag_id)
+            if not ok:
+                return self._output(
+                    f"Failed to remove tag: Tag '{tag_arg}' is not linked "
+                    f"to note {note_id}",
+                    None
+                )
+            return self._output(
+                "Tag removed successfully",
+                {'tag_id': tag_id, 'note_id': note_id}
+            )
+
+        entry, err = self._resolve_entry(
+            entry_id_arg, nb_name, nb_id, entry_title
+        )
+        if err:
+            return self._output(f"Failed to remove tag: {err}", None)
+        ok = self.db.remove_tag_from_entry(entry[0], tag_id)
+        if not ok:
+            return self._output(
+                f"Failed to remove tag: Tag '{tag_arg}' is not linked "
+                f"to entry {entry[0]}",
+                None
+            )
+        return self._output(
+            "Tag removed successfully",
+            {'tag_id': tag_id, 'entry_id': entry[0]}
+        )
+
 def main():
     parser = argparse.ArgumentParser(description='ProjEB - Project Electronic Book')
     parser.add_argument('--api', action='store_true', help='Run in API mode')
     subparsers = parser.add_subparsers(dest='command', help='Commands')
+
+    # General commands
+    subparsers.add_parser('init', help='Initialize ProjEB database and directories')
+    subparsers.add_parser('version', help='Show ProjEB version')
+    subparsers.add_parser('help', help='Show help message')
 
     # Notebook commands
     notebook_create = subparsers.add_parser('create-notebook', help='Create a new notebook')
@@ -611,30 +1000,81 @@ def main():
 
     subparsers.add_parser('list-notebooks', help='List all notebooks')
 
+    notebook_rename = subparsers.add_parser('rename-notebook', help='Rename a notebook')
+    notebook_rename.add_argument('--notebook', help='Current notebook name')
+    notebook_rename.add_argument('--notebook-id', type=int, help='Notebook ID')
+    notebook_rename.add_argument('--new-name', required=True, help='New notebook name')
+
+    notebook_status = subparsers.add_parser(
+        'set-notebook-status', help='Set notebook status (active or archived)'
+    )
+    notebook_status.add_argument('--notebook', help='Notebook name')
+    notebook_status.add_argument('--notebook-id', type=int, help='Notebook ID')
+    notebook_status.add_argument(
+        '--status',
+        required=True,
+        choices=['active', 'archived'],
+        help='New notebook status'
+    )
+
     # Entry commands
     entry_create = subparsers.add_parser('create-entry', help='Create a new entry')
-    entry_create.add_argument('--notebook', help='Notebook name')  # Changed from notebook-id
+    entry_create.add_argument('--notebook', help='Notebook name')
     entry_create.add_argument('--notebook-id', type=int, help='Notebook ID')
     entry_create.add_argument('--title', required=True, help='Entry title')
     entry_create.add_argument('--content', help='Entry content')
     entry_create.add_argument('--attachments', help='Comma-separated list of attachment paths')
     entry_create.add_argument('--tags', help='Comma-separated list of tags')
 
+    entry_list = subparsers.add_parser('list-entries', help='List entries')
+    entry_list.add_argument('--notebook', help='Filter by notebook name')
+    entry_list.add_argument('--notebook-id', type=int, help='Filter by notebook ID')
+    entry_list.add_argument('--tag', help='Filter by tag name or ID')
+
     # Tag commands
     subparsers.add_parser('list-tags', help='List all tags')
+    tag_rename = subparsers.add_parser('rename-tag', help='Rename a tag')
+    tag_rename.add_argument('--old-tag', required=True, help='Existing tag name or ID')
+    tag_rename.add_argument('--new-tag', required=True, help='New tag name')
+
+    tag_delete = subparsers.add_parser('delete-tag', help='Delete a tag')
+    tag_delete.add_argument('--tag', required=True, help='Tag name or ID to delete')
+
+    tag_add = subparsers.add_parser('add-tag', help='Add a tag to an entry or note')
+    tag_add.add_argument('--notebook', help='Notebook name (with --entry)')
+    tag_add.add_argument('--notebook-id', type=int, help='Notebook ID (with --entry)')
+    tag_add.add_argument('--entry', help='Entry title (with --notebook or --notebook-id)')
+    tag_add.add_argument('--entry-id', type=int, help='Entry ID')
+    tag_add.add_argument('--note-id', type=int, help='Note ID')
+    tag_add.add_argument('--tag', required=True, help='Tag name to add')
+
+    tag_remove = subparsers.add_parser('remove-tag', help='Remove a tag from an entry or note')
+    tag_remove.add_argument('--notebook', help='Notebook name (with --entry)')
+    tag_remove.add_argument('--notebook-id', type=int, help='Notebook ID (with --entry)')
+    tag_remove.add_argument('--entry', help='Entry title (with --notebook or --notebook-id)')
+    tag_remove.add_argument('--entry-id', type=int, help='Entry ID')
+    tag_remove.add_argument('--note-id', type=int, help='Note ID')
+    tag_remove.add_argument('--tag', required=True, help='Tag name or ID to remove')
+
     tag_merge = subparsers.add_parser('merge-tags', help='Merge multiple tags')
     tag_merge.add_argument('--tags', required=True, help='Comma-separated list of tag IDs or names to merge')
     tag_merge.add_argument('--new-tag', required=True, help='Name for the merged tag')
 
     # Note management
     note_create = subparsers.add_parser('create-note', help='Create a new note')
-    note_create.add_argument('--entry-id', required=True, type=int, help='Entry ID')
+    note_create.add_argument('--entry-id', type=int, help='Entry ID')
+    note_create.add_argument('--notebook', help='Notebook name (with --entry)')
+    note_create.add_argument('--notebook-id', type=int, help='Notebook ID (with --entry)')
+    note_create.add_argument('--entry', help='Entry title (with --notebook or --notebook-id)')
     note_create.add_argument('--content', required=True, help='Note content')
     note_create.add_argument('--attachments', help='Comma-separated list of attachment paths')
     note_create.add_argument('--tags', help='Comma-separated list of tags')
 
     note_list = subparsers.add_parser('list-notes', help='List notes for an entry')
-    note_list.add_argument('--entry-id', required=True, type=int, help='Entry ID')
+    note_list.add_argument('--entry-id', type=int, help='Entry ID')
+    note_list.add_argument('--notebook', help='Notebook name (with --entry)')
+    note_list.add_argument('--notebook-id', type=int, help='Notebook ID (with --entry)')
+    note_list.add_argument('--entry', help='Entry title (with --notebook or --notebook-id)')
 
     # Search
     search_parser = subparsers.add_parser('search', help='Search entries and notes')
@@ -655,19 +1095,47 @@ def main():
     # Parse arguments
     args = parser.parse_args()
 
+    if args.command == 'help':
+        if not args.api:
+            parser.print_help()
+        sys.exit(0)
+    if args.command == 'version':
+        if not args.api:
+            print(f"ProjEB version {PROJEB_VERSION}")
+        sys.exit(0)
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
     # Initialize ProjEB
     peb = ProjEB(api_mode=args.api)
 
     try:
         # Execute command
-        if args.command == 'create-notebook':
+        if args.command == 'init':
+            result = peb.init(args)
+        elif args.command == 'create-notebook':
             result = peb.create_notebook(args)
         elif args.command == 'list-notebooks':
             result = peb.list_notebooks(args)
+        elif args.command == 'rename-notebook':
+            result = peb.rename_notebook(args)
+        elif args.command == 'set-notebook-status':
+            result = peb.set_notebook_status(args)
         elif args.command == 'create-entry':
             result = peb.create_entry(args)
+        elif args.command == 'list-entries':
+            result = peb.list_entries(args)
         elif args.command == 'list-tags':
             result = peb.list_tags(args)
+        elif args.command == 'rename-tag':
+            result = peb.rename_tag(args)
+        elif args.command == 'delete-tag':
+            result = peb.delete_tag(args)
+        elif args.command == 'add-tag':
+            result = peb.add_tag(args)
+        elif args.command == 'remove-tag':
+            result = peb.remove_tag(args)
         elif args.command == 'merge-tags':
             result = peb.merge_tags(args)
         elif args.command == 'create-note':

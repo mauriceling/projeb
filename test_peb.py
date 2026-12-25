@@ -38,8 +38,13 @@ class Args:
         self.notebook = None  # Add this line
         self.notebook_id = None  # Keep for backward compatibility
         self.entry_id = None
+        self.entry = None
+        self.note_id = None
         self.title = None
+        self.old_tag = None
         self.new_tag = None
+        self.new_name = None
+        self.status = None
         self.output = None
         # Override with provided values
         for key, value in kwargs.items():
@@ -2425,6 +2430,436 @@ dir = {str(self.dirs['exports'])}
             self.assertEqual(names, {'NB_Before', 'NB_After'})
         finally:
             shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_search_includes_notes_and_note_only_tags(self):
+        """Search returns matching entries and notes, including note-only tags."""
+        nb = self.peb.create_notebook(Args(name='NB_NoteSearch', description='d'))
+        nb_id = nb['data']['id']
+        entry = self.peb.create_entry(Args(
+            notebook_id=nb_id,
+            title='PCR Protocol',
+            content='SharedNeedle in entry body',
+            tags='entry_only_tag'
+        ))
+        entry_id = entry['data']['id']
+        note = self.peb.create_note(Args(
+            entry_id=entry_id,
+            content='SharedNeedle in note body',
+            tags='note_only_tag'
+        ))
+        note_id = note['data']['id']
+
+        # Untagged search returns both entry and note
+        all_hits = self.peb.search(Args(query='SharedNeedle'))
+        self.assertEqual(len(all_hits['data']), 2)
+        types = {row['Type'] for row in all_hits['data']}
+        self.assertEqual(types, {'entry', 'note'})
+        note_hit = next(r for r in all_hits['data'] if r['Type'] == 'note')
+        self.assertEqual(note_hit['ID'], note_id)
+        self.assertEqual(note_hit['EntryID'], entry_id)
+        self.assertEqual(note_hit['NotebookID'], nb_id)
+        self.assertEqual(note_hit['Title'], 'PCR Protocol')
+        self.assertEqual(note_hit['Content'], 'SharedNeedle in note body')
+
+        # Tag filter matching only the note (parent entry does not carry it)
+        note_tag_hits = self.peb.search(
+            Args(query='SharedNeedle', tag='note_only_tag')
+        )
+        self.assertEqual(len(note_tag_hits['data']), 1)
+        self.assertEqual(note_tag_hits['data'][0]['Type'], 'note')
+        self.assertEqual(note_tag_hits['data'][0]['ID'], note_id)
+
+        # Tag filter matching only the entry
+        entry_tag_hits = self.peb.search(
+            Args(query='SharedNeedle', tag='entry_only_tag')
+        )
+        self.assertEqual(len(entry_tag_hits['data']), 1)
+        self.assertEqual(entry_tag_hits['data'][0]['Type'], 'entry')
+        self.assertEqual(entry_tag_hits['data'][0]['ID'], entry_id)
+
+    def test_archived_notebook_blocks_create_entry_and_attachments(self):
+        """Archived notebooks reject create_entry before copying attachments."""
+        src_dir = self.base_dir / 'src_archived_guard'
+        src_dir.mkdir(exist_ok=True)
+        try:
+            att = src_dir / 'blocked.txt'
+            att.write_text('should not copy')
+
+            nb = self.peb.create_notebook(Args(name='NB_Arch', description='d'))
+            nb_id = nb['data']['id']
+            arch_res = self.peb.set_notebook_status(
+                Args(notebook='NB_Arch', status='archived')
+            )
+            self.assertEqual(arch_res['data'], {'id': nb_id, 'status': 'archived'})
+
+            before_files = set(self.dirs['attachments'].iterdir())
+            blocked = self.peb.create_entry(Args(
+                notebook='NB_Arch',
+                title='Blocked Entry',
+                content='body',
+                attachments=str(att)
+            ))
+            self.assertIsNone(blocked['data'])
+            self.assertIn('archived', blocked['message'].lower())
+            self.assertEqual(self.peb.db.get_entries(notebook_id=nb_id), [])
+            self.assertEqual(set(self.dirs['attachments'].iterdir()), before_files)
+
+            # Direct DB guard also rejects archived notebook
+            self.assertIsNone(
+                self.peb.db.create_entry(nb_id, 'Direct Blocked', 'body')
+            )
+
+            # Re-activating allows entry creation again
+            act_res = self.peb.set_notebook_status(
+                Args(notebook_id=nb_id, status='active')
+            )
+            self.assertEqual(act_res['data'], {'id': nb_id, 'status': 'active'})
+            ok_entry = self.peb.create_entry(Args(
+                notebook='NB_Arch',
+                title='Allowed Entry',
+                content='body'
+            ))
+            self.assertIsNotNone(ok_entry['data'])
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
+
+    def test_note_name_lookup_and_list_notes_columns(self):
+        """create_note and list_notes support --notebook + --entry and reject ambiguity."""
+        nb = self.peb.create_notebook(Args(name='NB_Notes', description='d'))
+        nb_id = nb['data']['id']
+        entry = self.peb.create_entry(Args(
+            notebook='NB_Notes',
+            title='Run 1',
+            content='body'
+        ))
+        entry_id = entry['data']['id']
+
+        n1 = self.peb.create_note(Args(
+            notebook='NB_Notes',
+            entry='Run 1',
+            content='Note via notebook name'
+        ))
+        self.assertIsNotNone(n1['data'])
+
+        n2 = self.peb.create_note(Args(
+            notebook_id=nb_id,
+            entry='Run 1',
+            content='Note via notebook ID'
+        ))
+        self.assertIsNotNone(n2['data'])
+
+        listed = self.peb.list_notes(Args(notebook='NB_Notes', entry='Run 1'))
+        self.assertEqual(len(listed['data']), 2)
+        contents = {row['Content'] for row in listed['data']}
+        self.assertEqual(
+            contents, {'Note via notebook name', 'Note via notebook ID'}
+        )
+        for row in listed['data']:
+            self.assertEqual(row['EntryID'], entry_id)
+            self.assertIsInstance(_parse_ts(row['Created']), datetime)
+
+        # Ambiguous or incomplete combinations fail explicitly
+        for bad_args, substr in (
+            (Args(content='x'), 'Must specify'),
+            (Args(entry_id=entry_id, notebook='NB_Notes', entry='Run 1', content='x'), 'not both'),
+            (Args(entry='Run 1', content='x'), '--entry requires'),
+            (Args(notebook='NB_Notes', content='x'), 'requires --entry'),
+            (Args(notebook='NB_Notes', entry='Missing', content='x'), 'not found'),
+        ):
+            res = self.peb.create_note(bad_args)
+            self.assertIsNone(res['data'])
+            self.assertIn(substr, res['message'])
+
+    def test_init_version_and_list_entries(self):
+        """init, version, and list_entries work with optional notebook/tag filters."""
+        init_res = self.peb.init(Args())
+        self.assertIn('initialized successfully', init_res['message'])
+        self.assertIn('database', init_res['data'])
+
+        ver_res = self.peb.version(Args())
+        self.assertIn('ProjEB version', ver_res['message'])
+        self.assertIn('version', ver_res['data'])
+
+        nb1 = self.peb.create_notebook(Args(name='NB_One', description='d'))
+        nb2 = self.peb.create_notebook(Args(name='NB_Two', description='d'))
+        self.peb.create_entry(Args(
+            notebook='NB_One', title='E1', content='c1', tags='t_shared,t_one'
+        ))
+        self.peb.create_entry(Args(
+            notebook='NB_Two', title='E2', content='c2', tags='t_shared'
+        ))
+
+        all_entries = self.peb.list_entries(Args())
+        self.assertEqual(len(all_entries['data']), 2)
+
+        nb1_entries = self.peb.list_entries(Args(notebook='NB_One'))
+        self.assertEqual([e['Title'] for e in nb1_entries['data']], ['E1'])
+
+        tag_entries = self.peb.list_entries(Args(tag='t_shared'))
+        self.assertEqual(len(tag_entries['data']), 2)
+
+        both_entries = self.peb.list_entries(
+            Args(notebook_id=nb2['data']['id'], tag='t_shared')
+        )
+        self.assertEqual([e['Title'] for e in both_entries['data']], ['E2'])
+
+        missing_tag = self.peb.list_entries(Args(tag='no_such_tag'))
+        self.assertEqual(missing_tag['data'], [])
+
+        missing_nb = self.peb.list_entries(Args(notebook='NoSuchNB'))
+        self.assertIsNone(missing_nb['data'])
+        self.assertIn('not found', missing_nb['message'])
+
+    def test_notebook_rename_and_status_edge_cases(self):
+        """rename_notebook and set_notebook_status validate names, collisions, and status."""
+        nb1 = self.peb.create_notebook(Args(name='OldNB', description='d'))
+        self.peb.create_notebook(Args(name='TakenNB', description='d'))
+
+        ok = self.peb.rename_notebook(Args(notebook='OldNB', new_name='NewNB'))
+        self.assertEqual(ok['data'], {'id': nb1['data']['id'], 'name': 'NewNB'})
+        self.assertIsNotNone(self.peb.db.get_notebook_by_name('NewNB'))
+        self.assertIsNone(self.peb.db.get_notebook_by_name('OldNB'))
+
+        # Empty name, collision, and missing notebook
+        self.assertIsNone(
+            self.peb.rename_notebook(Args(notebook='NewNB', new_name='  '))['data']
+        )
+        dup = self.peb.rename_notebook(
+            Args(notebook='NewNB', new_name='TakenNB')
+        )
+        self.assertIsNone(dup['data'])
+        self.assertIn('already exists', dup['message'])
+
+        bad_status = self.peb.set_notebook_status(
+            Args(notebook='NewNB', status='deleted')
+        )
+        self.assertIsNone(bad_status['data'])
+        self.assertIn('Invalid status', bad_status['message'])
+
+    def test_rename_delete_add_remove_tag_commands(self):
+        """rename_tag, delete_tag, add_tag, and remove_tag enforce all invariants."""
+        nb = self.peb.create_notebook(Args(name='NB_TagOps', description='d'))
+        entry = self.peb.create_entry(Args(
+            notebook='NB_TagOps', title='TagEntry', content='body'
+        ))
+        entry_id = entry['data']['id']
+        note = self.peb.create_note(Args(entry_id=entry_id, content='note'))
+        note_id = note['data']['id']
+
+        # add_tag to entry (by notebook+entry) and to note (by note_id)
+        add_e = self.peb.add_tag(Args(
+            notebook='NB_TagOps', entry='TagEntry', tag='orig_tag'
+        ))
+        self.assertIsNotNone(add_e['data'])
+        add_n = self.peb.add_tag(Args(note_id=note_id, tag='note_tag'))
+        self.assertIsNotNone(add_n['data'])
+
+        # Ambiguous entry + note target rejected
+        ambig = self.peb.add_tag(Args(
+            entry_id=entry_id, note_id=note_id, tag='bad'
+        ))
+        self.assertIsNone(ambig['data'])
+        self.assertIn('not both', ambig['message'])
+
+        # rename_tag succeeds and blocks collision / nonexistent
+        ren_ok = self.peb.rename_tag(
+            Args(old_tag='orig_tag', new_tag='renamed_tag')
+        )
+        self.assertIsNotNone(ren_ok['data'])
+        self.assertIsNotNone(self.peb.db.get_tag_by_name('renamed_tag'))
+        self.assertIsNone(self.peb.db.get_tag_by_name('orig_tag'))
+
+        ren_dup = self.peb.rename_tag(
+            Args(old_tag='renamed_tag', new_tag='note_tag')
+        )
+        self.assertIsNone(ren_dup['data'])
+        self.assertIn('already exists', ren_dup['message'])
+
+        ren_missing = self.peb.rename_tag(
+            Args(old_tag='ghost', new_tag='other')
+        )
+        self.assertIsNone(ren_missing['data'])
+        self.assertIn('not found', ren_missing['message'])
+
+        # remove_tag succeeds when linked, fails explicitly when not linked
+        rem_ok = self.peb.remove_tag(Args(
+            notebook='NB_TagOps', entry='TagEntry', tag='renamed_tag'
+        ))
+        self.assertIsNotNone(rem_ok['data'])
+        rem_again = self.peb.remove_tag(Args(
+            entry_id=entry_id, tag='renamed_tag'
+        ))
+        self.assertIsNone(rem_again['data'])
+        self.assertIn('not linked', rem_again['message'])
+
+        rem_note = self.peb.remove_tag(Args(note_id=note_id, tag='note_tag'))
+        self.assertIsNotNone(rem_note['data'])
+
+        # delete_tag succeeds and rejects nonexistent
+        del_ok = self.peb.delete_tag(Args(tag='renamed_tag'))
+        self.assertIsNotNone(del_ok['data'])
+        self.assertIsNone(self.peb.db.get_tag_by_name('renamed_tag'))
+
+        del_missing = self.peb.delete_tag(Args(tag='renamed_tag'))
+        self.assertIsNone(del_missing['data'])
+        self.assertIn('not found', del_missing['message'])
+
+    def test_step6_additional_edge_cases(self):
+        """Cover notebook conflicts, tag/note/search edge cases, and DB error propagation."""
+        nb1 = self.peb.create_notebook(Args(name='EdgeNB1', description='d1'))
+        nb2 = self.peb.create_notebook(Args(name='EdgeNB2', description='d2'))
+        nb1_id = nb1['data']['id']
+        nb2_id = nb2['data']['id']
+
+        # 1. Conflicting vs matching --notebook and --notebook-id
+        conflict = self.peb.create_entry(Args(
+            notebook='EdgeNB1', notebook_id=nb2_id, title='Bad', content='c'
+        ))
+        self.assertIsNone(conflict['data'])
+        self.assertIn('Conflicting --notebook and --notebook-id', conflict['message'])
+
+        matched = self.peb.create_entry(Args(
+            notebook='EdgeNB1', notebook_id=nb1_id, title='TitleOnlyNeedle',
+            content='plain body'
+        ))
+        self.assertIsNotNone(matched['data'])
+        entry_id = matched['data']['id']
+
+        # 2. list_notes via --entry-id (fixed columns) & error paths
+        note = self.peb.create_note(Args(
+            entry_id=entry_id, content='NoteOnlyNeedle', tags='n_tag_only'
+        ))
+        note_id = note['data']['id']
+        listed_by_id = self.peb.list_notes(Args(entry_id=entry_id))
+        self.assertEqual(len(listed_by_id['data']), 1)
+        self.assertEqual(listed_by_id['data'][0]['EntryID'], entry_id)
+        self.assertEqual(listed_by_id['data'][0]['Content'], 'NoteOnlyNeedle')
+        self.assertIsInstance(
+            _parse_ts(listed_by_id['data'][0]['Created']), datetime
+        )
+        for bad_list_args in (
+            Args(),
+            Args(entry_id=entry_id, notebook='EdgeNB1', entry='TitleOnlyNeedle'),
+            Args(entry_id=99999),
+        ):
+            bad_res = self.peb.list_notes(bad_list_args)
+            self.assertIsNone(bad_res['data'])
+            self.assertIn('Failed to list notes', bad_res['message'])
+
+        # 3. search: title-only entry match, note-only match, note-only tag by numeric ID
+        title_hit = self.peb.search(Args(query='TitleOnlyNeedle'))
+        self.assertEqual(len(title_hit['data']), 1)
+        self.assertEqual(title_hit['data'][0]['Type'], 'entry')
+
+        note_only_hit = self.peb.search(Args(query='NoteOnlyNeedle'))
+        self.assertEqual(len(note_only_hit['data']), 1)
+        self.assertEqual(note_only_hit['data'][0]['Type'], 'note')
+
+        n_tag_row = self.peb.db.get_tag_by_name('n_tag_only')
+        note_by_tag_id = self.peb.search(
+            Args(query='NoteOnlyNeedle', tag=str(n_tag_row[0]))
+        )
+        self.assertEqual(len(note_by_tag_id['data']), 1)
+        self.assertEqual(note_by_tag_id['data'][0]['ID'], note_id)
+
+        # 4. rename_notebook by ID & nonexistent; set_notebook_status nonexistent
+        ren_by_id = self.peb.rename_notebook(
+            Args(notebook_id=nb2_id, new_name='EdgeNB2_Renamed')
+        )
+        self.assertEqual(
+            ren_by_id['data'], {'id': nb2_id, 'name': 'EdgeNB2_Renamed'}
+        )
+        self.assertIsNone(
+            self.peb.rename_notebook(Args(notebook_id=99999, new_name='X'))['data']
+        )
+        self.assertIsNone(
+            self.peb.set_notebook_status(
+                Args(notebook_id=99999, status='archived')
+            )['data']
+        )
+
+        # 5. rename_tag by numeric ID, blank new_tag, and legacy padded collision
+        conn = self.peb.db.connect()
+        conn.execute(
+            "INSERT INTO tags(name, description) VALUES(?, ?)",
+            (" legacy_pad_ren ", "")
+        )
+        conn.commit()
+        src_tag_id = self.peb.db.create_tag('src_for_id_rename')
+        self.assertIsNone(
+            self.peb.rename_tag(Args(old_tag=str(src_tag_id), new_tag='  '))['data']
+        )
+        pad_collision = self.peb.rename_tag(
+            Args(old_tag=str(src_tag_id), new_tag='legacy_pad_ren')
+        )
+        self.assertIsNone(pad_collision['data'])
+        self.assertIn('already exists', pad_collision['message'])
+
+        ren_id_ok = self.peb.rename_tag(
+            Args(old_tag=str(src_tag_id), new_tag='renamed_by_id')
+        )
+        self.assertEqual(
+            ren_id_ok['data'], {'id': src_tag_id, 'name': 'renamed_by_id'}
+        )
+
+        # 6. add_tag / remove_tag edge cases
+        self.assertIsNone(
+            self.peb.add_tag(Args(entry_id=entry_id, tag='  '))['data']
+        )
+        self.assertIsNone(
+            self.peb.add_tag(Args(note_id=99999, tag='x'))['data']
+        )
+        # Idempotent re-link
+        self.assertIsNotNone(
+            self.peb.add_tag(Args(entry_id=entry_id, tag='renamed_by_id'))['data']
+        )
+        self.assertIsNotNone(
+            self.peb.add_tag(Args(entry_id=entry_id, tag='renamed_by_id'))['data']
+        )
+        self.assertIsNone(
+            self.peb.remove_tag(Args(entry_id=entry_id, tag='ghost_tag'))['data']
+        )
+        self.assertIsNone(
+            self.peb.remove_tag(Args(note_id=99999, tag='renamed_by_id'))['data']
+        )
+        unlinked_note = self.peb.remove_tag(
+            Args(note_id=note_id, tag='renamed_by_id')
+        )
+        self.assertIsNone(unlinked_note['data'])
+        self.assertIn('not linked', unlinked_note['message'])
+
+        # 7. delete_tag live cascade on entry_tags + note_tags via numeric ID
+        self.assertIsNotNone(
+            self.peb.add_tag(Args(note_id=note_id, tag='renamed_by_id'))['data']
+        )
+        del_live = self.peb.delete_tag(Args(tag=str(src_tag_id)))
+        self.assertEqual(del_live['data'], {'id': src_tag_id})
+        self.assertEqual(self.peb.db.get_entry_tags(entry_id), [])
+        self.assertNotIn(
+            src_tag_id, [t[0] for t in self.peb.db.get_note_tags(note_id)]
+        )
+
+        # 8. DB error propagation in init, list_entries, and search
+        with mock.patch.object(
+            self.peb.db, 'create_database', return_value=False
+        ):
+            init_fail = self.peb.init(Args())
+            self.assertIsNone(init_fail['data'])
+            self.assertIn('Initialization failed', init_fail['message'])
+
+        with mock.patch.object(
+            self.peb.db, 'get_entries', side_effect=sqlite3.Error('boom')
+        ):
+            le_fail = self.peb.list_entries(Args())
+            self.assertIsNone(le_fail['data'])
+            self.assertIn('boom', le_fail['message'])
+
+        with mock.patch.object(
+            self.peb.db, 'search', side_effect=sqlite3.Error('search_boom')
+        ):
+            s_fail = self.peb.search(Args(query='x'))
+            self.assertIsNone(s_fail['data'])
+            self.assertIn('search_boom', s_fail['message'])
 
 def make_readonly(path):
     """Make a directory read-only in a cross-platform way"""

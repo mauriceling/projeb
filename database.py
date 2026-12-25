@@ -1,5 +1,6 @@
 import sqlite3
 import os
+import sys
 import datetime
 import shutil
 import uuid
@@ -354,12 +355,15 @@ class Database:
                 c.execute(sql_create_entry_tags)
                 c.execute(sql_create_note_tags)
                 conn.commit()
+                return True
             except sqlite3.Error as e:
                 if conn.in_transaction:
                     conn.rollback()
-                print(f"Error creating database tables: {e}")
+                sys.stderr.write(f"Error creating database tables: {e}\n")
+                return False
         else:
-            print("Error: Cannot create database connection.")
+            sys.stderr.write("Error: Cannot create database connection.\n")
+            return False
 
     def create_notebook(self, name, description=""):
         """Create a new notebook."""
@@ -436,7 +440,7 @@ class Database:
         return dest
 
     def create_entry(self, notebook_id, title, content="", attachments=None):
-        """Create a new entry in a notebook."""
+        """Create a new entry in an active notebook."""
         sql = """INSERT INTO entries(notebook_id, title, content, created_at)
                  VALUES(?, ?, ?, ?)"""
         conn = self.connect()
@@ -445,6 +449,24 @@ class Database:
         copied_files = []
         try:
             cur = conn.cursor()
+            cur.execute(
+                "SELECT status FROM notebooks WHERE id = ?",
+                (notebook_id,)
+            )
+            nb_row = cur.fetchone()
+            if nb_row is None:
+                sys.stderr.write(
+                    f"Error creating entry: Notebook ID {notebook_id} "
+                    "not found\n"
+                )
+                return None
+            if nb_row[0] != 'active':
+                sys.stderr.write(
+                    f"Error creating entry: Notebook ID {notebook_id} "
+                    f"is {nb_row[0]}\n"
+                )
+                return None
+
             cur.execute(sql, (notebook_id, title, content, _now()))
             entry_id = cur.lastrowid
 
@@ -587,6 +609,36 @@ class Database:
         return self._add_link("note_tags", "note_id", "notes",
                               note_id, tag_id)
 
+    def _remove_link(self, table, owner_col, owner_id, tag_id):
+        """Remove a tag link from an entry or note; True if a row was deleted."""
+        if owner_id is None or tag_id is None:
+            return False
+        sql = "DELETE FROM {t} WHERE {o} = ? AND tag_id = ?".format(
+            t=table, o=owner_col
+        )
+        conn = self.connect()
+        if conn is None:
+            return False
+        try:
+            cur = conn.cursor()
+            cur.execute(sql, (owner_id, tag_id))
+            removed = cur.rowcount > 0
+            conn.commit()
+            return removed
+        except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
+            sys.stderr.write(f"Error removing tag link: {e}\n")
+            return False
+
+    def remove_tag_from_entry(self, entry_id, tag_id):
+        """Remove a tag link from an entry; False if not linked."""
+        return self._remove_link("entry_tags", "entry_id", entry_id, tag_id)
+
+    def remove_tag_from_note(self, note_id, tag_id):
+        """Remove a tag link from a note; False if not linked."""
+        return self._remove_link("note_tags", "note_id", note_id, tag_id)
+
     def get_tags(self):
         """Get all tags."""
         sql = """SELECT id, name, description 
@@ -669,18 +721,18 @@ class Database:
 
     def get_entries(self, notebook_id=None, tag_id=None):
         """Get entries with optional filters."""
-        if notebook_id and tag_id:
+        if notebook_id is not None and tag_id is not None:
             sql = """SELECT DISTINCT e.* FROM entries e
                      JOIN entry_tags et ON e.id = et.entry_id
                      WHERE e.notebook_id = ? AND et.tag_id = ?
                      ORDER BY e.created_at DESC"""
             params = (notebook_id, tag_id)
-        elif notebook_id:
+        elif notebook_id is not None:
             sql = """SELECT * FROM entries
                      WHERE notebook_id = ?
                      ORDER BY created_at DESC"""
             params = (notebook_id,)
-        elif tag_id:
+        elif tag_id is not None:
             sql = """SELECT DISTINCT e.* FROM entries e
                      JOIN entry_tags et ON e.id = et.entry_id
                      WHERE et.tag_id = ?
@@ -692,14 +744,10 @@ class Database:
 
         conn = self.connect()
         if conn is None:
-            return []
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, params)
-            return cur.fetchall()
-        except sqlite3.Error as e:
-            print(f"Error getting entries: {e}")
-            return []
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        return cur.fetchall()
 
     def get_notes(self, entry_id):
         """Get all notes for an entry."""
@@ -718,32 +766,73 @@ class Database:
             return []
 
     def search(self, query, tag_id=None):
-        """Search entries and notes by content"""
+        """Search entries and notes by content with optional tag filter."""
+        pattern = f"%{query}%"
         if tag_id is not None:
-            sql = """SELECT DISTINCT e.id, e.notebook_id, e.title, e.content, e.created_at 
-                     FROM entries e
-                     LEFT JOIN entry_tags et ON e.id = et.entry_id
-                     WHERE (e.title LIKE ? OR e.content LIKE ?)
-                     AND et.tag_id = ?
-                     ORDER BY created_at DESC"""
-            params = (f"%{query}%", f"%{query}%", tag_id)
+            sql = """SELECT id, notebook_id, title, content, created_at,
+                            item_type, entry_id
+                     FROM (
+                         SELECT DISTINCT e.id AS id,
+                                e.notebook_id AS notebook_id,
+                                e.title AS title,
+                                e.content AS content,
+                                e.created_at AS created_at,
+                                'entry' AS item_type,
+                                e.id AS entry_id
+                         FROM entries e
+                         JOIN entry_tags et ON e.id = et.entry_id
+                         WHERE (e.title LIKE ? OR e.content LIKE ?)
+                         AND et.tag_id = ?
+                         UNION ALL
+                         SELECT DISTINCT n.id AS id,
+                                e.notebook_id AS notebook_id,
+                                e.title AS title,
+                                n.content AS content,
+                                n.created_at AS created_at,
+                                'note' AS item_type,
+                                n.entry_id AS entry_id
+                         FROM notes n
+                         JOIN entries e ON n.entry_id = e.id
+                         JOIN note_tags nt ON n.id = nt.note_id
+                         WHERE n.content LIKE ?
+                         AND nt.tag_id = ?
+                     )
+                     ORDER BY created_at DESC, item_type ASC, id DESC"""
+            params = (pattern, pattern, tag_id, pattern, tag_id)
         else:
-            sql = """SELECT id, notebook_id, title, content, created_at 
-                     FROM entries
-                     WHERE title LIKE ? OR content LIKE ?
-                     ORDER BY created_at DESC"""
-            params = (f"%{query}%", f"%{query}%")
+            sql = """SELECT id, notebook_id, title, content, created_at,
+                            item_type, entry_id
+                     FROM (
+                         SELECT e.id AS id,
+                                e.notebook_id AS notebook_id,
+                                e.title AS title,
+                                e.content AS content,
+                                e.created_at AS created_at,
+                                'entry' AS item_type,
+                                e.id AS entry_id
+                         FROM entries e
+                         WHERE e.title LIKE ? OR e.content LIKE ?
+                         UNION ALL
+                         SELECT n.id AS id,
+                                e.notebook_id AS notebook_id,
+                                e.title AS title,
+                                n.content AS content,
+                                n.created_at AS created_at,
+                                'note' AS item_type,
+                                n.entry_id AS entry_id
+                         FROM notes n
+                         JOIN entries e ON n.entry_id = e.id
+                         WHERE n.content LIKE ?
+                     )
+                     ORDER BY created_at DESC, item_type ASC, id DESC"""
+            params = (pattern, pattern, pattern)
 
         conn = self.connect()
         if conn is None:
-            return []
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, params)
-            return cur.fetchall()
-        except sqlite3.Error as e:
-            print(f"Error searching: {e}")
-            return []
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        return cur.fetchall()
 
     def merge_tags(self, old_tag_ids, new_tag_name):
         """Merge multiple tags into a NEW tag.
@@ -832,7 +921,9 @@ class Database:
             return None
 
     def update_notebook_status(self, notebook_id, status):
-        """Update notebook status (active/archived)."""
+        """Update notebook status ('active' or 'archived')."""
+        if notebook_id is None or status not in ('active', 'archived'):
+            return False
         sql = """UPDATE notebooks 
                  SET status = ?
                  WHERE id = ?"""
@@ -842,35 +933,77 @@ class Database:
         try:
             cur = conn.cursor()
             cur.execute(sql, (status, notebook_id))
+            updated = cur.rowcount > 0
             conn.commit()
-            return True
+            return updated
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
             print(f"Error updating notebook status: {e}")
             return False
 
-    def rename_tag(self, tag_id, new_name):
-        """Rename a tag."""
-        sql = """UPDATE tags 
-                 SET name = ?
-                 WHERE id = ?"""
+    def rename_notebook(self, notebook_id, new_name):
+        """Rename a notebook; False if missing, blank, or name already taken."""
+        if notebook_id is None or not _is_nonempty_str(new_name):
+            return False
+        normalized_name = new_name.strip()
         conn = self.connect()
         if conn is None:
             return False
         try:
             cur = conn.cursor()
-            cur.execute(sql, (new_name, tag_id))
+            cur.execute(
+                "SELECT id FROM notebooks WHERE name = ?",
+                (normalized_name,)
+            )
+            if cur.fetchone() is not None:
+                return False
+            cur.execute(
+                "UPDATE notebooks SET name = ? WHERE id = ?",
+                (normalized_name, notebook_id)
+            )
+            updated = cur.rowcount > 0
             conn.commit()
-            return True
+            return updated
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error renaming tag: {e}")
+            sys.stderr.write(f"Error renaming notebook: {e}\n")
+            return False
+
+    def rename_tag(self, tag_id, new_name):
+        """Rename a tag; False if missing, blank, or name already exists."""
+        if tag_id is None or not _is_nonempty_str(new_name):
+            return False
+        normalized_name = new_name.strip()
+        conn = self.connect()
+        if conn is None:
+            return False
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._TAG_BY_NAME_SQL.format(cols="id"),
+                (normalized_name,) * 3
+            )
+            if cur.fetchone() is not None:
+                return False
+            cur.execute(
+                "UPDATE tags SET name = ? WHERE id = ?",
+                (normalized_name, tag_id)
+            )
+            updated = cur.rowcount > 0
+            conn.commit()
+            return updated
+        except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
+            sys.stderr.write(f"Error renaming tag: {e}\n")
             return False
 
     def delete_tag(self, tag_id):
-        """Delete a tag and its relationships."""
+        """Delete a tag and its relationships; False if tag does not exist."""
+        if tag_id is None:
+            return False
         conn = self.connect()
         if conn is None:
             return False
@@ -879,12 +1012,13 @@ class Database:
             cur.execute("DELETE FROM entry_tags WHERE tag_id = ?", (tag_id,))
             cur.execute("DELETE FROM note_tags WHERE tag_id = ?", (tag_id,))
             cur.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+            deleted = cur.rowcount > 0
             conn.commit()
-            return True
+            return deleted
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error deleting tag: {e}")
+            sys.stderr.write(f"Error deleting tag: {e}\n")
             return False
 
     def get_notebook_by_name(self, name):
@@ -900,6 +1034,40 @@ class Database:
             return cur.fetchone()
         except sqlite3.Error as e:
             print(f"Error getting notebook: {e}")
+            return None
+
+    def get_notebook_by_id(self, notebook_id):
+        """Get notebook by ID."""
+        if notebook_id is None:
+            return None
+        sql = """SELECT * FROM notebooks
+                 WHERE id = ?"""
+        conn = self.connect()
+        if conn is None:
+            return None
+        try:
+            cur = conn.cursor()
+            cur.execute(sql, (notebook_id,))
+            return cur.fetchone()
+        except sqlite3.Error as e:
+            print(f"Error getting notebook: {e}")
+            return None
+
+    def get_note_by_id(self, note_id):
+        """Get note by ID."""
+        if note_id is None:
+            return None
+        sql = """SELECT * FROM notes
+                 WHERE id = ?"""
+        conn = self.connect()
+        if conn is None:
+            return None
+        try:
+            cur = conn.cursor()
+            cur.execute(sql, (note_id,))
+            return cur.fetchone()
+        except sqlite3.Error as e:
+            print(f"Error getting note: {e}")
             return None
 
     def get_entry_by_title(self, notebook_id, title):
