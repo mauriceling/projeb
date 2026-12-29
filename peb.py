@@ -4,7 +4,7 @@ import os
 import sqlite3
 import configparser
 from pathlib import Path
-from database import Database
+from database import Database, _safe_unlink
 from datetime import datetime
 from tabulate import tabulate
 import json
@@ -12,11 +12,64 @@ import shutil
 import tempfile
 import zipfile
 
-PROJEB_VERSION = "0.1.0"
+PROJEB_VERSION = "0.3.0"
+
+
+def _emit_api_json(payload):
+    """Write a deterministic API response JSON object to stdout."""
+    if (
+        not isinstance(payload, dict)
+        or 'message' not in payload
+        or 'data' not in payload
+    ):
+        raise TypeError(
+            "API payload must be a dict containing 'message' and 'data'"
+        )
+    print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+
+
+class _ProjEBArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that emits JSON and exits 1 on --api errors."""
+
+    _active_api_mode = False
+
+    @staticmethod
+    def _has_top_level_api_flag(raw_args):
+        for tok in raw_args:
+            if tok == '--':
+                return False
+            if tok == '--api':
+                return True
+            if not tok.startswith('-'):
+                return False
+        return False
+
+    def parse_args(self, args=None, namespace=None):
+        raw = sys.argv[1:] if args is None else list(args)
+        prev = _ProjEBArgumentParser._active_api_mode
+        _ProjEBArgumentParser._active_api_mode = (
+            self._has_top_level_api_flag(raw)
+        )
+        try:
+            return super().parse_args(args, namespace)
+        finally:
+            _ProjEBArgumentParser._active_api_mode = prev
+
+    def error(self, message):
+        if _ProjEBArgumentParser._active_api_mode:
+            sys.stderr.write(f"{self.prog}: error: {message}\n")
+            _emit_api_json({
+                'message': f"Invalid arguments: {message}",
+                'data': None,
+            })
+            self.exit(1)
+        super().error(message)
+
 
 class ProjEB:
     def __init__(self, api_mode=False):
         self.api_mode = api_mode
+        self._last_ok = False
         self.db = None
         self.config = self._load_config()
         try:
@@ -34,22 +87,70 @@ class ProjEB:
             raise RuntimeError(f"Database initialization failed: {str(e)}")
 
     def _load_config(self):
-        """Load configuration from ini file"""
-        config = configparser.ConfigParser()
+        """Load configuration and resolve relative paths to config dir."""
+        config = configparser.ConfigParser(interpolation=None)
         config_file = os.environ.get('PROJEB_CONFIG', 'configuration.ini')
-        
-        if not config.read(config_file):
-            raise RuntimeError(f"Could not read configuration file: {config_file}")
-            
-        # Validate required sections and options
-        required_sections = ['database', 'attachments', 'backup', 'export']
+        if (
+            not isinstance(config_file, str)
+            or not config_file.strip()
+            or '\x00' in config_file
+        ):
+            raise RuntimeError(
+                f"Could not read configuration file: {config_file}"
+            )
+        raw_cfg_path = Path(config_file)
+        if raw_cfg_path.drive and not raw_cfg_path.is_absolute():
+            raise RuntimeError(
+                "Drive-relative configuration path is not allowed: "
+                f"{config_file}"
+            )
+        try:
+            if not raw_cfg_path.is_file() or not config.read(
+                str(raw_cfg_path), encoding='utf-8-sig'
+            ):
+                raise RuntimeError(
+                    f"Could not read configuration file: {config_file}"
+                )
+        except (configparser.Error, UnicodeDecodeError, OSError) as e:
+            raise RuntimeError(
+                f"Could not read configuration file: {config_file}: {e}"
+            ) from e
+
+        required_sections = ('database', 'attachments', 'backup', 'export')
         for section in required_sections:
             if section not in config:
-                raise RuntimeError(f"Missing required section '{section}' in config file")
-                
-        if 'file' not in config['database']:
-            raise RuntimeError("Missing required 'file' option in [database] section")
-            
+                raise RuntimeError(
+                    f"Missing required section '{section}' in config file"
+                )
+
+        required_paths = (
+            ('database', 'file'),
+            ('attachments', 'dir'),
+            ('backup', 'dir'),
+            ('export', 'dir'),
+        )
+        config_dir = Path(os.path.abspath(str(raw_cfg_path))).parent
+        for section, option in required_paths:
+            if option not in config[section]:
+                raise RuntimeError(
+                    f"Missing required '{option}' option in "
+                    f"[{section}] section"
+                )
+            raw_val = config[section][option].strip()
+            if not raw_val or '\x00' in raw_val:
+                raise RuntimeError(
+                    f"Invalid '{option}' path in [{section}] section"
+                )
+            val_path = Path(raw_val)
+            if val_path.drive and not val_path.is_absolute():
+                raise RuntimeError(
+                    f"Drive-relative '{option}' path in [{section}] "
+                    f"section is not allowed: {raw_val}"
+                )
+            config[section][option] = os.path.abspath(
+                str(config_dir / val_path)
+            )
+
         return config
 
     def _ensure_directories(self):
@@ -64,6 +165,7 @@ class ProjEB:
 
     def _output(self, message, data=None):
         """Handle output based on mode"""
+        self._last_ok = data is not None
         if self.api_mode:
             return {"message": message, "data": data}
         else:
@@ -73,6 +175,7 @@ class ProjEB:
                 else:
                     print(data)
             print(message)
+            return None
 
     def create_notebook(self, args):
         """Create a new notebook"""
@@ -85,7 +188,10 @@ class ProjEB:
 
     def list_notebooks(self, args):
         """List all notebooks"""
-        notebooks = self.db.get_notebooks()
+        try:
+            notebooks = self.db.get_notebooks()
+        except sqlite3.Error as e:
+            return self._output(f"Failed to list notebooks: {e}", None)
         formatted_notebooks = []
         for nb in notebooks:
             formatted_notebooks.append({
@@ -429,19 +535,23 @@ class ProjEB:
 
         if missing:
             return self._output(
-                f"Failed to merge tags: Invalid tag IDs - not found: {', '.join(missing)}"
+                "Failed to merge tags: Invalid tag IDs - not found: "
+                f"{', '.join(missing)}",
+                None
             )
 
         new_name = str(args.new_tag).strip()
         if self.db.get_tag_by_name(new_name):
             return self._output(
-                f"Failed to merge tags: Tag '{new_name}' already exists"
+                f"Failed to merge tags: Tag '{new_name}' already exists",
+                None
             )
 
-        # Keep the original return contract: no 'data' payload on merge
         result = self.db.merge_tags(tag_ids, new_name)
+        data = {'id': result, 'name': new_name} if result else None
         return self._output(
-            "Tags merged successfully" if result else "Failed to merge tags"
+            "Tags merged successfully" if result else "Failed to merge tags",
+            data
         )
 
     def create_note(self, args):
@@ -500,7 +610,10 @@ class ProjEB:
         )
         if err:
             return self._output(f"Failed to list notes: {err}", None)
-        notes = self.db.get_notes(entry[0])
+        try:
+            notes = self.db.get_notes(entry[0])
+        except sqlite3.Error as e:
+            return self._output(f"Failed to list notes: {e}", None)
         formatted_notes = []
         for note in notes:
             formatted_notes.append({
@@ -612,9 +725,12 @@ class ProjEB:
 
             os.replace(str(tmp_path), str(export_path))
             tmp_path = None
-            return self._output(f"Data exported to {export_path}")
+            return self._output(
+                f"Data exported to {export_path}",
+                {'path': str(export_path)}
+            )
         except (sqlite3.Error, PermissionError, OSError, ValueError) as e:
-            return self._output(f"Export failed: {str(e)}")
+            return self._output(f"Export failed: {str(e)}", None)
         finally:
             if tmp_path is not None and tmp_path.exists():
                 try:
@@ -679,56 +795,194 @@ class ProjEB:
                     f"Warning: {missing_att} imported attachment file(s) "
                     f"not found in {att_dir}.\n"
                 )
-            return self._output("Data imported successfully")
+            data = {
+                'path': str(import_path),
+                'skipped_entries': summary['skipped_entries'],
+                'skipped_notes': summary['skipped_notes'],
+                'skipped_attachments': summary['skipped_attachments'],
+            }
+            return self._output("Data imported successfully", data)
         except (ValueError, OSError, sqlite3.Error) as e:
-            return self._output(f"Import failed: {e}")
+            return self._output(f"Import failed: {e}", None)
+
+    def _snapshot_database(self, db_path, snapshot_path):
+        """Write a consistent SQLite snapshot of db_path to snapshot_path."""
+        own_src = False
+        if (
+            self.db is not None
+            and self.db.conn is not None
+            and Path(os.path.abspath(str(self.db.db_file)))
+            == Path(os.path.abspath(str(db_path)))
+        ):
+            src_conn = self.db.conn
+        else:
+            src_conn = sqlite3.connect(str(db_path))
+            own_src = True
+
+        try:
+            dst_conn = sqlite3.connect(str(snapshot_path))
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+        finally:
+            if own_src:
+                src_conn.close()
 
     def backup(self, args):
-        """Create a backup of the entire ELN"""
+        """Create a ZIP backup (DB snapshot + sorted attachments)."""
+        snap_db_path = None
+        tmp_zip_path = None
         try:
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            # Get absolute path of backup directory
-            backup_dir = Path(self.config['backup']['dir']).resolve()
-            
-            # If backup directory is relative, make it relative to config file location
-            if not backup_dir.is_absolute():
-                config_dir = Path(os.environ.get('PROJEB_CONFIG', 'configuration.ini')).parent
-                backup_dir = (config_dir / self.config['backup']['dir']).resolve()
-                
-            # Create backup directory if it doesn't exist
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            
-            backup_path = backup_dir / f"backup_{timestamp}.zip"
-            
-            # Test if directory is writable
-            test_file = backup_dir / '.write_test'
+            output_arg = getattr(args, 'output', None)
+            overwrite = bool(getattr(args, 'overwrite', False))
+            db_path = Path(self.config['database']['file'])
+            attachments_dir = Path(self.config['attachments']['dir'])
+
+            if output_arg is not None:
+                if (
+                    not isinstance(output_arg, (str, Path))
+                    or not str(output_arg).strip()
+                ):
+                    return self._output(
+                        "Backup failed: Output file path cannot be empty"
+                    )
+                raw_output_str = str(output_arg).strip()
+                if '\x00' in raw_output_str:
+                    return self._output(
+                        "Backup failed: Output file path contains invalid "
+                        "NUL byte"
+                    )
+                backup_path = Path(raw_output_str)
+                if backup_path.drive and not backup_path.is_absolute():
+                    return self._output(
+                        "Backup failed: Drive-relative output path "
+                        f"'{backup_path}' is not allowed"
+                    )
+                if backup_path.exists() and backup_path.is_dir():
+                    return self._output(
+                        f"Backup failed: Output path '{backup_path}' "
+                        "is a directory"
+                    )
+                abs_out = backup_path.resolve()
+                if abs_out == db_path.resolve():
+                    return self._output(
+                        f"Backup failed: Output path '{backup_path}' "
+                        "cannot overwrite active database"
+                    )
+                abs_att = attachments_dir.resolve()
+                if abs_out == abs_att or abs_att in abs_out.parents:
+                    return self._output(
+                        f"Backup failed: Output path '{backup_path}' "
+                        "cannot be inside attachments directory"
+                    )
+                target_dir = (
+                    backup_path.parent
+                    if str(backup_path.parent) else Path('.')
+                )
+                if not target_dir.is_dir():
+                    return self._output(
+                        f"Backup failed: Directory {target_dir} "
+                        "is not writable"
+                    )
+                if backup_path.exists() and not os.access(
+                    str(backup_path), os.W_OK
+                ):
+                    return self._output(
+                        f"Backup failed: File {backup_path} is not writable"
+                    )
+                if backup_path.exists() and not overwrite:
+                    return self._output(
+                        f"Backup failed: Output file '{backup_path}' "
+                        "already exists (use --overwrite to replace)"
+                    )
+            else:
+                target_dir = Path(self.config['backup']['dir'])
+                try:
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                except (PermissionError, OSError):
+                    return self._output(
+                        f"Backup failed: Directory {target_dir} "
+                        "is not writable"
+                    )
+                if not target_dir.is_dir():
+                    return self._output(
+                        f"Backup failed: Directory {target_dir} "
+                        "is not writable"
+                    )
+                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+                backup_path = target_dir / f"backup_{timestamp}.zip"
+                if backup_path.exists():
+                    return self._output(
+                        f"Backup failed: Output file '{backup_path}' "
+                        "already exists"
+                    )
+
+            if not db_path.is_file():
+                return self._output(
+                    f"Backup failed: Database file not found at {db_path}"
+                )
+
             try:
-                test_file.touch()
-                test_file.unlink()
+                with tempfile.NamedTemporaryFile(
+                    mode='wb',
+                    dir=str(target_dir),
+                    prefix='.projeb_dbsnap_',
+                    suffix='.tmp',
+                    delete=False
+                ) as snap_file:
+                    snap_db_path = Path(snap_file.name)
+                with tempfile.NamedTemporaryFile(
+                    mode='wb',
+                    dir=str(target_dir),
+                    prefix='.projeb_backup_',
+                    suffix='.tmp',
+                    delete=False
+                ) as tmp_file:
+                    tmp_zip_path = Path(tmp_file.name)
             except (PermissionError, OSError):
-                return self._output(f"Backup failed: Directory {backup_dir} is not writable")
-                
-            with zipfile.ZipFile(backup_path, 'w') as backup_zip:
-                # Backup database using absolute paths
-                db_path = Path(self.config['database']['file']).resolve()
-                if not db_path.exists():
-                    return self._output(f"Backup failed: Database file not found at {db_path}")
-                backup_zip.write(db_path, db_path.name)
-                
-                # Backup attachments using absolute paths
-                attachments_dir = Path(self.config['attachments']['dir']).resolve()
+                return self._output(
+                    f"Backup failed: Directory {target_dir} is not writable"
+                )
+
+            self._snapshot_database(db_path, snap_db_path)
+
+            with zipfile.ZipFile(str(tmp_zip_path), 'w') as backup_zip:
+                backup_zip.write(str(snap_db_path), db_path.name)
                 if attachments_dir.exists():
-                    for file_path in attachments_dir.rglob('*'):
-                        if file_path.is_file():
-                            rel_path = file_path.relative_to(attachments_dir)
-                            backup_zip.write(
-                                str(file_path),
-                                f"attachments/{rel_path.as_posix()}"
-                            )
-            
-            return self._output(f"Backup created at {backup_path}")
-        except (PermissionError, OSError) as e:
-            return self._output(f"Backup failed: {str(e)}")
+                    att_files = sorted(
+                        (
+                            p for p in attachments_dir.rglob('*')
+                            if p.is_file()
+                        ),
+                        key=lambda p: p.relative_to(
+                            attachments_dir
+                        ).as_posix()
+                    )
+                    for file_path in att_files:
+                        rel_path = file_path.relative_to(attachments_dir)
+                        backup_zip.write(
+                            str(file_path),
+                            f"attachments/{rel_path.as_posix()}"
+                        )
+
+            os.replace(str(tmp_zip_path), str(backup_path))
+            tmp_zip_path = None
+            return self._output(
+                f"Backup created at {backup_path}",
+                {'path': str(backup_path)}
+            )
+        except (sqlite3.Error, PermissionError, OSError, ValueError) as e:
+            return self._output(f"Backup failed: {str(e)}", None)
+        finally:
+            for tmp_path in (snap_db_path, tmp_zip_path):
+                if tmp_path is not None and tmp_path.exists():
+                    _safe_unlink(tmp_path)
+                    if tmp_path.exists():
+                        sys.stderr.write(
+                            f"Warning: could not remove temp file "
+                            f"{tmp_path}\n"
+                        )
 
     def restore(self, args):
         """Restore ELN from backup"""
@@ -830,7 +1084,12 @@ class ProjEB:
                 if not self.db.connect():
                     raise RuntimeError("Database connection failed")
 
-            return self._output("Restore completed successfully")
+            data = {
+                'backup_file': str(backup_path),
+                'database': str(db_path),
+                'attachments': str(attachments_dir),
+            }
+            return self._output("Restore completed successfully", data)
         except (
             zipfile.BadZipFile,
             sqlite3.Error,
@@ -883,7 +1142,10 @@ class ProjEB:
 
     def list_tags(self, args):
         """List all tags"""
-        tags = self.db.get_tags()
+        try:
+            tags = self.db.get_tags()
+        except sqlite3.Error as e:
+            return self._output(f"Failed to list tags: {e}", None)
         formatted_tags = []
         for tag in tags:
             formatted_tags.append({
@@ -1058,7 +1320,9 @@ class ProjEB:
         )
 
 def main():
-    parser = argparse.ArgumentParser(description='ProjEB - Project Electronic Book')
+    parser = _ProjEBArgumentParser(
+        description='ProjEB - Project Electronic Book'
+    )
     parser.add_argument('--api', action='store_true', help='Run in API mode')
     subparsers = parser.add_subparsers(dest='command', help='Commands')
 
@@ -1168,6 +1432,12 @@ def main():
 
     # Backup/Restore
     backup_parser = subparsers.add_parser('backup', help='Create backup')
+    backup_parser.add_argument('--output', help='Output file path')
+    backup_parser.add_argument(
+        '--overwrite',
+        action='store_true',
+        help='Overwrite output file if it already exists'
+    )
     restore_parser = subparsers.add_parser('restore', help='Restore from backup')
     restore_parser.add_argument('--backup-file', required=True, help='Backup file path')
 
@@ -1175,19 +1445,42 @@ def main():
     args = parser.parse_args()
 
     if args.command == 'help':
-        if not args.api:
+        if args.api:
+            _emit_api_json({
+                'message': 'ProjEB help',
+                'data': {'usage': parser.format_help()},
+            })
+        else:
             parser.print_help()
         sys.exit(0)
     if args.command == 'version':
-        if not args.api:
+        if args.api:
+            _emit_api_json({
+                'message': f'ProjEB version {PROJEB_VERSION}',
+                'data': {'version': PROJEB_VERSION},
+            })
+        else:
             print(f"ProjEB version {PROJEB_VERSION}")
         sys.exit(0)
     if not args.command:
-        parser.print_help()
+        if args.api:
+            _emit_api_json({
+                'message': 'No command specified',
+                'data': None,
+            })
+        else:
+            parser.print_help()
         sys.exit(1)
 
     # Initialize ProjEB
-    peb = ProjEB(api_mode=args.api)
+    try:
+        peb = ProjEB(api_mode=args.api)
+    except RuntimeError as e:
+        if args.api:
+            _emit_api_json({'message': str(e), 'data': None})
+        else:
+            sys.stderr.write(f"Error: {e}\n")
+        sys.exit(1)
 
     try:
         # Execute command
@@ -1232,12 +1525,19 @@ def main():
         elif args.command == 'restore':
             result = peb.restore(args)
         else:
-            parser.print_help()
+            if args.api:
+                _emit_api_json({
+                    'message': f'Unknown command: {args.command}',
+                    'data': None,
+                })
+            else:
+                parser.print_help()
             sys.exit(1)
 
-        # Return result if in API mode
         if args.api:
+            _emit_api_json(result)
             sys.exit(0 if result.get('data') is not None else 1)
+        sys.exit(0 if peb._last_ok else 1)
     finally:
         if peb.db is not None:
             peb.db.close()

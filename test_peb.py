@@ -46,6 +46,7 @@ class Args:
         self.new_name = None
         self.status = None
         self.output = None
+        self.overwrite = False
         # Override with provided values
         for key, value in kwargs.items():
             setattr(self, key, value)
@@ -84,6 +85,8 @@ class TestProjEB(unittest.TestCase):
         # Create directories
         for dir_path in self.dirs.values():
             dir_path.mkdir(parents=True, exist_ok=True)
+        for stale_zip in self.dirs['backups'].glob('backup_*.zip'):
+            stale_zip.unlink()
         
         # Create test configuration
         self.config_path = self.base_dir / 'test_config.ini'
@@ -1047,17 +1050,31 @@ dir = {str(self.dirs['exports'].absolute())}
 
     def test_output_handling(self):
         """Test output handling in different modes"""
-        # Test API mode
         peb_api = ProjEB(api_mode=True)
-        result = peb_api._output("Test message", {"key": "value"})
-        self.assertIsInstance(result, dict)
-        self.assertEqual(result["message"], "Test message")
-        self.assertEqual(result["data"], {"key": "value"})
-        
-        # Test CLI mode
         peb_cli = ProjEB(api_mode=False)
-        result = peb_cli._output("Test message", {"key": "value"})
-        self.assertIsNone(result)
+        try:
+            # Test API mode
+            result = peb_api._output("Test message", {"key": "value"})
+            self.assertIsInstance(result, dict)
+            self.assertEqual(result["message"], "Test message")
+            self.assertEqual(result["data"], {"key": "value"})
+            self.assertTrue(peb_api._last_ok)
+
+            # Test CLI mode
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = peb_cli._output("Test message", {"key": "value"})
+            self.assertIsNone(result)
+            self.assertTrue(peb_cli._last_ok)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                fail_res = peb_cli._output("Failed message", None)
+            self.assertIsNone(fail_res)
+            self.assertFalse(peb_cli._last_ok)
+        finally:
+            if peb_api.db is not None:
+                peb_api.db.close()
+            if peb_cli.db is not None:
+                peb_cli.db.close()
 
     def test_notebook_validation(self):
         """Test notebook validation"""
@@ -1445,8 +1462,10 @@ dir = {str(self.dirs['exports'])}
         # Merge by tag names
         res1 = self.peb.merge_tags(Args(tags="t1, t2", new_tag="merged12"))
         self.assertEqual(res1['message'], "Tags merged successfully")
-        self.assertIsNone(res1.get('data'))  # original contract: no payload
         merged12_id = self.peb.db.get_tag_by_name("merged12")[0]
+        self.assertEqual(
+            res1.get('data'), {'id': merged12_id, 'name': 'merged12'}
+        )
         self.assertIsNone(self.peb.db.get_tag_by_name("t1"))
         self.assertIsNone(self.peb.db.get_tag_by_name("t2"))
 
@@ -2964,6 +2983,615 @@ dir = {str(self.dirs['exports'])}
             self.assertFalse(self.peb.db.rename_notebook(nb_id, 'PaddedNB'))
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+    def test_step8_version_and_config_relative_paths(self):
+        """Verify 0.3.0 version and config-relative paths across CWDs."""
+        ver = self.peb.version(Args())
+        self.assertEqual(ver['data']['version'], '0.3.0')
+
+        orig_cwd = os.getcwd()
+        orig_cfg = os.environ.get('PROJEB_CONFIG')
+        local_peb = None
+        with tempfile.TemporaryDirectory(prefix='projeb_s8_cfg_') as root:
+            root_path = Path(root)
+            cfg_dir = root_path / 'cfg%20dir'
+            run_cwd = root_path / 'other_cwd'
+            cfg_dir.mkdir()
+            run_cwd.mkdir()
+
+            ini_path = cfg_dir / 'rel.ini'
+            ini_path.write_text(
+                '[database]\nfile = binder.db\n'
+                '[attachments]\ndir = att\n'
+                '[backup]\ndir = bak\n'
+                '[export]\ndir = exp\n',
+                encoding='utf-8-sig'
+            )
+            att_src = run_cwd / 'sample.txt'
+            att_src.write_text('rel-cwd-attachment', encoding='utf-8')
+
+            try:
+                os.environ['PROJEB_CONFIG'] = str(ini_path)
+                os.chdir(str(run_cwd))
+                local_peb = ProjEB(api_mode=True)
+
+                self.assertEqual(
+                    Path(local_peb.config['database']['file']),
+                    cfg_dir / 'binder.db'
+                )
+                self.assertEqual(
+                    Path(local_peb.config['attachments']['dir']),
+                    cfg_dir / 'att'
+                )
+                self.assertEqual(
+                    Path(local_peb.config['backup']['dir']),
+                    cfg_dir / 'bak'
+                )
+                self.assertEqual(
+                    Path(local_peb.config['export']['dir']),
+                    cfg_dir / 'exp'
+                )
+
+                nb = local_peb.create_notebook(
+                    Args(name='RelNB', description='d')
+                )
+                self.assertIsNotNone(nb['data'])
+                entry = local_peb.create_entry(Args(
+                    notebook='RelNB',
+                    title='RelEntry',
+                    content='body',
+                    attachments='sample.txt'
+                ))
+                self.assertIsNotNone(entry['data'])
+
+                exp_res = local_peb.export_data(Args())
+                self.assertIn('Data exported to', exp_res['message'])
+                self.assertTrue(list((cfg_dir / 'exp').glob('export_*.json')))
+
+                bak_res = local_peb.backup(Args())
+                self.assertIn('Backup created at', bak_res['message'])
+                bak_zips = list((cfg_dir / 'bak').glob('backup_*.zip'))
+                self.assertEqual(len(bak_zips), 1)
+
+                # CWD must only contain sample.txt (no DB or config dirs)
+                self.assertEqual(
+                    [p.name for p in run_cwd.iterdir()],
+                    ['sample.txt']
+                )
+
+                # Restore from backup while still in run_cwd
+                local_peb.db.close()
+                (cfg_dir / 'binder.db').unlink()
+                shutil.rmtree(str(cfg_dir / 'att'))
+                local_peb = ProjEB(api_mode=True)
+                rst = local_peb.restore(Args(backup_file=str(bak_zips[0])))
+                self.assertEqual(
+                    rst['message'], 'Restore completed successfully'
+                )
+                self.assertEqual(len(local_peb.db.get_notebooks()), 1)
+                self.assertEqual(
+                    [p.name for p in run_cwd.iterdir()],
+                    ['sample.txt']
+                )
+            finally:
+                if local_peb is not None and local_peb.db is not None:
+                    local_peb.db.close()
+                os.chdir(orig_cwd)
+                if orig_cfg is not None:
+                    os.environ['PROJEB_CONFIG'] = orig_cfg
+                else:
+                    os.environ.pop('PROJEB_CONFIG', None)
+
+    def test_step8_config_fast_fail_validation(self):
+        """Invalid, malformed, missing-dir, and drive-rel configs fail."""
+        orig_cfg = os.environ.get('PROJEB_CONFIG')
+        with tempfile.TemporaryDirectory(prefix='projeb_s8_badcfg_') as tmp:
+            tmp_path = Path(tmp)
+            try:
+                # Blank and directory PROJEB_CONFIG
+                for bad_env in ('', '   ', str(tmp_path)):
+                    os.environ['PROJEB_CONFIG'] = bad_env
+                    with self.assertRaises(RuntimeError):
+                        ProjEB(api_mode=True)
+
+                # NUL-byte in config path (simulated via os.environ.get)
+                with mock.patch.object(
+                    os.environ, 'get', return_value='bad\x00.ini'
+                ):
+                    with self.assertRaises(RuntimeError):
+                        ProjEB(api_mode=True)
+
+                # NUL-byte in INI option value
+                nul_opt = tmp_path / 'nul_opt.ini'
+                nul_opt.write_text(
+                    '[database]\nfile = bad\x00.db\n'
+                    '[attachments]\ndir = att\n'
+                    '[backup]\ndir = bak\n'
+                    '[export]\ndir = exp\n',
+                    encoding='utf-8'
+                )
+                os.environ['PROJEB_CONFIG'] = str(nul_opt)
+                with self.assertRaises(RuntimeError):
+                    ProjEB(api_mode=True)
+
+                # Malformed INI without section header
+                malformed = tmp_path / 'malformed.ini'
+                malformed.write_text('not_a_section = 1\n', encoding='utf-8')
+                os.environ['PROJEB_CONFIG'] = str(malformed)
+                with self.assertRaises(RuntimeError):
+                    ProjEB(api_mode=True)
+
+                # Missing 'dir' option in [backup]
+                no_dir = tmp_path / 'no_dir.ini'
+                no_dir.write_text(
+                    '[database]\nfile = a.db\n'
+                    '[attachments]\ndir = att\n'
+                    '[backup]\n'
+                    '[export]\ndir = exp\n',
+                    encoding='utf-8'
+                )
+                os.environ['PROJEB_CONFIG'] = str(no_dir)
+                with self.assertRaises(RuntimeError):
+                    ProjEB(api_mode=True)
+
+                # Blank option value
+                blank_opt = tmp_path / 'blank_opt.ini'
+                blank_opt.write_text(
+                    '[database]\nfile =   \n'
+                    '[attachments]\ndir = att\n'
+                    '[backup]\ndir = bak\n'
+                    '[export]\ndir = exp\n',
+                    encoding='utf-8'
+                )
+                os.environ['PROJEB_CONFIG'] = str(blank_opt)
+                with self.assertRaises(RuntimeError):
+                    ProjEB(api_mode=True)
+
+                if os.name == 'nt':
+                    os.environ['PROJEB_CONFIG'] = 'C:rel.ini'
+                    with self.assertRaises(RuntimeError):
+                        ProjEB(api_mode=True)
+
+                    drive_opt = tmp_path / 'drive_opt.ini'
+                    drive_opt.write_text(
+                        '[database]\nfile = C:rel.db\n'
+                        '[attachments]\ndir = att\n'
+                        '[backup]\ndir = bak\n'
+                        '[export]\ndir = exp\n',
+                        encoding='utf-8'
+                    )
+                    os.environ['PROJEB_CONFIG'] = str(drive_opt)
+                    with self.assertRaises(RuntimeError):
+                        ProjEB(api_mode=True)
+            finally:
+                if orig_cfg is not None:
+                    os.environ['PROJEB_CONFIG'] = orig_cfg
+                else:
+                    os.environ.pop('PROJEB_CONFIG', None)
+
+    def test_step8_backup_output_guards_and_atomicity(self):
+        """Verify backup --output/--overwrite guards and atomicity."""
+        work_dir = self.base_dir / 'step8_backup_cases'
+        work_dir.mkdir(exist_ok=True)
+        ro_target = work_dir / 'readonly.zip'
+        blocker = work_dir / 'blocker_file.txt'
+        orig_bak_dir = self.peb.config['backup']['dir']
+        try:
+            att_src = work_dir / 'att_s8.txt'
+            att_src.write_text('s8-bytes', encoding='utf-8')
+            nb = self.peb.create_notebook(Args(name='S8NB', description='d'))
+            self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='S8Entry',
+                content='body',
+                attachments=str(att_src)
+            ))
+
+            # 1. Invalid --output paths
+            for bad_out, expected in (
+                ('   ', 'cannot be empty'),
+                ('bad\x00.zip', 'NUL byte'),
+                (str(work_dir), 'is a directory'),
+                (str(self.db_file), 'cannot overwrite active database'),
+                (
+                    str(self.dirs['attachments'] / 'inside.zip'),
+                    'inside attachments directory'
+                ),
+                (str(work_dir / 'missing_dir' / 'x.zip'), 'not writable'),
+            ):
+                res = self.peb.backup(Args(output=bad_out))
+                self.assertIn('Backup failed', res['message'])
+                self.assertIn(expected, res['message'])
+
+            if os.name == 'nt':
+                dr_res = self.peb.backup(Args(output='C:rel_out.zip'))
+                self.assertIn('Drive-relative', dr_res['message'])
+
+            # 2. Unwritable default backup dir (beneath regular file)
+            blocker.write_text('not a dir', encoding='utf-8')
+            self.peb.config['backup']['dir'] = str(blocker / 'nested')
+            unw_res = self.peb.backup(Args())
+            self.assertIn('not writable', unw_res['message'])
+            self.peb.config['backup']['dir'] = orig_bak_dir
+
+            # 3. Read-only target file
+            ro_target.write_bytes(b'ro-keep')
+            os.chmod(str(ro_target), 0o444)
+            ro_res = self.peb.backup(Args(output=str(ro_target)))
+            self.assertIn('not writable', ro_res['message'])
+            self.assertEqual(ro_target.read_bytes(), b'ro-keep')
+
+            # 4. Existing target refused without --overwrite; replaced with it
+            custom_zip = work_dir / 'custom.zip'
+            custom_zip.write_bytes(b'original-zip-bytes')
+            refused = self.peb.backup(Args(output=str(custom_zip)))
+            self.assertIn('already exists', refused['message'])
+            self.assertEqual(custom_zip.read_bytes(), b'original-zip-bytes')
+
+            # 5. Mid-backup failure preserves existing file even w/ overwrite
+            with mock.patch(
+                'peb.zipfile.ZipFile',
+                side_effect=OSError('simulated zip error')
+            ):
+                fail_res = self.peb.backup(
+                    Args(output=str(custom_zip), overwrite=True)
+                )
+            self.assertIn('Backup failed', fail_res['message'])
+            self.assertEqual(custom_zip.read_bytes(), b'original-zip-bytes')
+            self.assertEqual(list(work_dir.glob('.projeb_*.tmp')), [])
+
+            # 6. Successful overwrite via conn.backup() & restore round-trip
+            ok_res = self.peb.backup(
+                Args(output=str(custom_zip), overwrite=True)
+            )
+            self.assertEqual(
+                ok_res['message'], f"Backup created at {custom_zip}"
+            )
+            self.assertTrue(zipfile.is_zipfile(str(custom_zip)))
+            self.assertEqual(list(work_dir.glob('.projeb_*.tmp')), [])
+
+            # 7. Restore round-trip from the overwritten backup
+            self.peb.db.close()
+            self.db_file.unlink()
+            shutil.rmtree(str(self.dirs['attachments']))
+            self.peb = ProjEB(api_mode=True)
+            rst = self.peb.restore(Args(backup_file=str(custom_zip)))
+            self.assertEqual(rst['message'], 'Restore completed successfully')
+            self.assertEqual(len(self.peb.db.get_notebooks()), 1)
+
+            # 8. Missing DB file fails without creating empty output zip
+            missing_zip = work_dir / 'should_not_exist.zip'
+            self.peb.db.close()
+            self.db_file.unlink()
+            no_db = self.peb.backup(Args(output=str(missing_zip)))
+            self.assertIn('Database file not found', no_db['message'])
+            self.assertFalse(missing_zip.exists())
+        finally:
+            self.peb.config['backup']['dir'] = orig_bak_dir
+            if ro_target.exists():
+                try:
+                    os.chmod(str(ro_target), 0o666)
+                except OSError:
+                    pass
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _write_ini(self, path, skip=None, db_file='a.db'):
+        """Write a 4-section INI, optionally omitting one option."""
+        lines = []
+        for section, option, value in (
+            ('database', 'file', db_file),
+            ('attachments', 'dir', 'att'),
+            ('backup', 'dir', 'bak'),
+            ('export', 'dir', 'exp'),
+        ):
+            lines.append(f'[{section}]')
+            if (section, option) != skip:
+                lines.append(f'{option} = {value}')
+        path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    def test_step8_config_missing_options_and_percent_values(self):
+        """Each required option is enforced; '%' in values loads."""
+        orig_cfg = os.environ.get('PROJEB_CONFIG')
+        with tempfile.TemporaryDirectory(prefix='projeb_s8_opt_') as tmp:
+            tmp_path = Path(tmp)
+            try:
+                for skip in (
+                    ('database', 'file'),
+                    ('attachments', 'dir'),
+                    ('backup', 'dir'),
+                    ('export', 'dir'),
+                ):
+                    ini = tmp_path / f'missing_{skip[0]}.ini'
+                    self._write_ini(ini, skip=skip)
+                    os.environ['PROJEB_CONFIG'] = str(ini)
+                    with self.assertRaises(RuntimeError) as ctx:
+                        ProjEB(api_mode=True)
+                    self.assertIn(skip[1], str(ctx.exception))
+
+                pct_ini = tmp_path / 'pct.ini'
+                self._write_ini(pct_ini, db_file='bin%x.db')
+                os.environ['PROJEB_CONFIG'] = str(pct_ini)
+                local_peb = ProjEB(api_mode=True)
+                try:
+                    self.assertEqual(
+                        Path(local_peb.config['database']['file']),
+                        tmp_path / 'bin%x.db'
+                    )
+                finally:
+                    local_peb.db.close()
+            finally:
+                if orig_cfg is not None:
+                    os.environ['PROJEB_CONFIG'] = orig_cfg
+                else:
+                    os.environ.pop('PROJEB_CONFIG', None)
+
+    def test_step8_default_backup_collision_is_refused(self):
+        """Same-second default backups never silently replace a file."""
+        self.peb.create_notebook(Args(name='CollideNB', description='d'))
+        with mock.patch('peb.datetime') as fake_dt:
+            fake_dt.now.return_value.strftime.return_value = '20260101_000000'
+            first = self.peb.backup(Args())
+            target = self.dirs['backups'] / 'backup_20260101_000000.zip'
+            self.assertEqual(
+                first['message'], f"Backup created at {target}"
+            )
+            first_bytes = target.read_bytes()
+            self.peb.create_notebook(Args(name='CollideNB2', description='d'))
+            second = self.peb.backup(Args())
+        self.assertIn('Backup failed', second['message'])
+        self.assertIn('already exists', second['message'])
+        self.assertEqual(target.read_bytes(), first_bytes)
+        self.assertEqual(
+            list(self.dirs['backups'].glob('.projeb_*.tmp')), []
+        )
+
+    def test_step8_snapshot_uses_online_backup_and_own_connection(self):
+        """conn.backup() is used; a closed handle gets its own connection."""
+        self.peb.create_notebook(Args(name='SnapNB', description='d'))
+        real_conn = self.peb.db.conn
+
+        class _CountingConn:
+            calls = 0
+
+            def backup(self, target):
+                type(self).calls += 1
+                return real_conn.backup(target)
+
+        self.peb.db.conn = _CountingConn()
+        snap = self.base_dir / 'snap_proxy.db'
+        try:
+            self.peb._snapshot_database(self.db_file, snap)
+        finally:
+            self.peb.db.conn = real_conn
+        self.assertEqual(_CountingConn.calls, 1)
+
+        self.peb.db.close()
+        own = self.base_dir / 'snap_own.db'
+        self.peb._snapshot_database(self.db_file, own)
+        for path in (snap, own):
+            chk = sqlite3.connect(str(path))
+            try:
+                rows = chk.execute('SELECT name FROM notebooks').fetchall()
+            finally:
+                chk.close()
+            self.assertEqual(rows, [('SnapNB',)])
+            path.unlink()
+
+    def test_step8_snapshot_failure_leaves_no_temp_files(self):
+        """A sqlite3.Error mid-snapshot preserves target; no temp files."""
+        work_dir = self.base_dir / 'step8_snap_fail'
+        work_dir.mkdir(exist_ok=True)
+        try:
+            target = work_dir / 'keep.zip'
+            target.write_bytes(b'keep')
+            with mock.patch.object(
+                self.peb, '_snapshot_database',
+                side_effect=sqlite3.Error('snap boom')
+            ):
+                res = self.peb.backup(
+                    Args(output=str(target), overwrite=True)
+                )
+            self.assertIn('snap boom', res['message'])
+            self.assertEqual(target.read_bytes(), b'keep')
+            self.assertEqual(list(work_dir.glob('.projeb_*.tmp')), [])
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def test_step8_backup_zip_member_order_is_sorted(self):
+        """ZIP lists the DB first, then attachments sorted by path."""
+        work_dir = self.base_dir / 'step8_order'
+        work_dir.mkdir(exist_ok=True)
+        try:
+            self.peb.create_notebook(Args(name='OrderNB', description='d'))
+            att_dir = self.dirs['attachments']
+            for name in ('zz.txt', 'aa.txt', 'mm.txt'):
+                (att_dir / name).write_text(name, encoding='utf-8')
+            out = work_dir / 'order.zip'
+            res = self.peb.backup(Args(output=str(out)))
+            self.assertIn('Backup created at', res['message'])
+            with zipfile.ZipFile(str(out)) as zf:
+                names = zf.namelist()
+            self.assertEqual(names[0], self.db_file.name)
+            att_names = [n for n in names[1:] if '/' in n]
+            self.assertEqual(att_names, sorted(att_names))
+            self.assertEqual(len(att_names), len(names) - 1)
+            for name in ('aa.txt', 'mm.txt', 'zz.txt'):
+                self.assertIn(f'attachments/{name}', att_names)
+            self.assertLess(
+                att_names.index('attachments/aa.txt'),
+                att_names.index('attachments/mm.txt')
+            )
+            self.assertLess(
+                att_names.index('attachments/mm.txt'),
+                att_names.index('attachments/zz.txt')
+            )
+        finally:
+            for name in ('zz.txt', 'aa.txt', 'mm.txt'):
+                (self.dirs['attachments'] / name).unlink()
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def test_step8_output_guard_symlink_and_case_aliases(self):
+        """Aliases of the active DB / attachments dir are rejected."""
+        work_dir = self.base_dir / 'step8_alias'
+        work_dir.mkdir(exist_ok=True)
+        try:
+            if os.name == 'nt':
+                db_alias = str(self.db_file).upper()
+                att_alias = str(self.dirs['attachments']).upper() + '\\x.zip'
+                res_db = self.peb.backup(Args(output=db_alias))
+                self.assertIn('cannot overwrite', res_db['message'])
+                res_att = self.peb.backup(Args(output=att_alias))
+                self.assertIn('inside attachments', res_att['message'])
+            link = work_dir / 'db_link.zip'
+            try:
+                os.symlink(str(self.db_file), str(link))
+            except (OSError, NotImplementedError):
+                link = None
+            if link is not None:
+                res = self.peb.backup(
+                    Args(output=str(link), overwrite=True)
+                )
+                self.assertIn('cannot overwrite', res['message'])
+            elif os.name != 'nt':
+                self.fail('symlink creation unexpectedly unavailable')
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def test_step8_relative_output_resolves_against_cwd(self):
+        """A relative --output is anchored at CWD, not the config dir."""
+        work_dir = self.base_dir / 'step8_rel_out'
+        work_dir.mkdir(exist_ok=True)
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(str(work_dir))
+            res = self.peb.backup(Args(output='rel_out.zip'))
+            self.assertEqual(
+                res['message'], 'Backup created at rel_out.zip'
+            )
+            self.assertTrue((work_dir / 'rel_out.zip').is_file())
+            self.assertFalse((self.base_dir / 'rel_out.zip').exists())
+        finally:
+            os.chdir(orig_cwd)
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def test_step9_structured_api_data_payloads(self):
+        """Structured data payloads for export/import/backup/restore/merge."""
+        from peb import _emit_api_json
+
+        with self.assertRaises(TypeError):
+            _emit_api_json("not-a-dict")
+        with self.assertRaises(TypeError):
+            _emit_api_json({'message': 'missing data key'})
+
+        nb = self.peb.create_notebook(Args(name='S9NB', description='d'))
+        nb_id = nb['data']['id']
+        self.peb.create_entry(Args(
+            notebook_id=nb_id,
+            title='S9Entry',
+            content='Body',
+            tags='s9_a,s9_b'
+        ))
+
+        merged = self.peb.merge_tags(Args(tags='s9_a,s9_b', new_tag='s9_m'))
+        self.assertEqual(merged['message'], 'Tags merged successfully')
+        self.assertIsInstance(merged['data'], dict)
+        self.assertEqual(merged['data']['name'], 's9_m')
+        self.assertIsInstance(merged['data']['id'], int)
+
+        out_json = self.base_dir / 's9_export.json'
+        out_zip = self.base_dir / 's9_backup.zip'
+        try:
+            exp = self.peb.export_data(Args(output=str(out_json)))
+            self.assertEqual(exp['data'], {'path': str(out_json)})
+            exp_dup = self.peb.export_data(Args(output=str(out_json)))
+            self.assertIsNone(exp_dup['data'])
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                imp = self.peb.import_data(Args(file=str(out_json)))
+            self.assertEqual(imp['data'], {
+                'path': str(out_json),
+                'skipped_entries': 1,
+                'skipped_notes': 0,
+                'skipped_attachments': 0,
+            })
+            self.assertIsNone(
+                self.peb.import_data(Args(file='no_such_s9.json'))['data']
+            )
+
+            bak = self.peb.backup(Args(output=str(out_zip)))
+            self.assertEqual(bak['data'], {'path': str(out_zip)})
+            bak_dup = self.peb.backup(Args(output=str(out_zip)))
+            self.assertIsNone(bak_dup['data'])
+
+            rst = self.peb.restore(Args(backup_file=str(out_zip)))
+            self.assertEqual(rst['data'], {
+                'backup_file': str(out_zip),
+                'database': str(self.config_path.parent / 'test.db'),
+                'attachments': str(self.dirs['attachments'].absolute()),
+            })
+            self.assertIsNone(
+                self.peb.restore(Args(backup_file='no_such_s9.zip'))['data']
+            )
+        finally:
+            for p in (out_json, out_zip):
+                if p.exists():
+                    p.unlink()
+
+    def test_step9_read_methods_propagate_sqlite_errors(self):
+        """get_notebooks, get_tags, get_notes, get_attachments raise errors."""
+        nb = self.peb.create_notebook(Args(name='ErrNB', description='d'))
+        entry = self.peb.create_entry(Args(
+            notebook_id=nb['data']['id'], title='ErrEntry', content='c'
+        ))
+        entry_id = entry['data']['id']
+
+        with mock.patch.object(self.peb.db, 'connect', return_value=None):
+            with self.assertRaises(sqlite3.Error):
+                self.peb.db.get_notebooks()
+            with self.assertRaises(sqlite3.Error):
+                self.peb.db.get_tags()
+            with self.assertRaises(sqlite3.Error):
+                self.peb.db.get_notes(entry_id)
+            with self.assertRaises(sqlite3.Error):
+                self.peb.db.get_attachments(entry_id=entry_id)
+
+        with mock.patch.object(
+            self.peb.db, 'get_notebooks', side_effect=sqlite3.Error('nb_err')
+        ):
+            res = self.peb.list_notebooks(Args())
+            self.assertIsNone(res['data'])
+            self.assertIn('nb_err', res['message'])
+
+        with mock.patch.object(
+            self.peb.db, 'get_tags', side_effect=sqlite3.Error('tag_err')
+        ):
+            res = self.peb.list_tags(Args())
+            self.assertIsNone(res['data'])
+            self.assertIn('tag_err', res['message'])
+
+        with mock.patch.object(
+            self.peb.db, 'get_notes', side_effect=sqlite3.Error('note_err')
+        ):
+            res = self.peb.list_notes(Args(entry_id=entry_id))
+            self.assertIsNone(res['data'])
+            self.assertIn('note_err', res['message'])
+
+    def test_step9_database_errors_route_only_to_stderr(self):
+        """Database error diagnostics never write to stdout."""
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), \
+                contextlib.redirect_stderr(err_buf):
+            self.peb.db.create_notebook('DupErrNB', 'd1')
+            self.assertIsNone(self.peb.db.create_notebook('DupErrNB', 'd2'))
+            t1 = self.peb.db.create_tag('err_t1')
+            t2 = self.peb.db.create_tag('err_t2')
+            self.assertIsNone(self.peb.db.merge_tags([t1, t2], 'err_t1'))
+
+        self.assertEqual(out_buf.getvalue(), '')
+        self.assertIn('Error creating notebook', err_buf.getvalue())
+        self.assertIn('Error merging tags', err_buf.getvalue())
 
 def make_readonly(path):
     """Make a directory read-only in a cross-platform way"""

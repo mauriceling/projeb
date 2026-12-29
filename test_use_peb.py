@@ -1,3 +1,4 @@
+import json
 import unittest
 import os
 import re
@@ -990,6 +991,252 @@ dir = {str(self.dirs['exports'].absolute())}
                     f'README command failed ({cmd_line}): '
                     f'{res.stderr or res.stdout}'
                 )
+
+    def test_step8_config_relative_paths_and_backup_output_cli(self):
+        """CLI resolves relative INI paths and backup --output."""
+        repo_dir = Path(__file__).resolve().parent
+        peb_py = str(repo_dir / 'peb.py')
+
+        with tempfile.TemporaryDirectory(prefix='projeb_s8_cli_') as root:
+            root_path = Path(root)
+            cfg_root = root_path / 'cfg_root'
+            work_cwd = root_path / 'work_cwd'
+            (cfg_root / 'nested').mkdir(parents=True)
+            work_cwd.mkdir()
+
+            cfg_file = cfg_root / 'rel_config.ini'
+            cfg_file.write_text(
+                '[database]\nfile = nested/lab.db\n'
+                '[attachments]\ndir = my_attachments\n'
+                '[backup]\ndir = my_backups\n'
+                '[export]\ndir = my_exports\n',
+                encoding='utf-8'
+            )
+            sample_att = work_cwd / 'sample.txt'
+            sample_att.write_text('cli-s8-payload', encoding='utf-8')
+
+            env = os.environ.copy()
+            env['PROJEB_CONFIG'] = str(cfg_file)
+
+            def run_peb(*cli_args):
+                return subprocess.run(
+                    [sys.executable, peb_py] + list(cli_args),
+                    cwd=str(work_cwd),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    timeout=15
+                )
+
+            self.assertEqual(run_peb('init').returncode, 0)
+            self.assertEqual(
+                run_peb(
+                    'create-notebook', '--name', 'CliS8NB',
+                    '--description', 'd'
+                ).returncode,
+                0
+            )
+            self.assertEqual(
+                run_peb(
+                    'create-entry', '--notebook', 'CliS8NB',
+                    '--title', 'CliS8Entry', '--content', 'Body',
+                    '--attachments', 'sample.txt'
+                ).returncode,
+                0
+            )
+            self.assertEqual(run_peb('export').returncode, 0)
+            self.assertEqual(run_peb('backup').returncode, 0)
+
+            self.assertTrue((cfg_root / 'nested' / 'lab.db').is_file())
+            self.assertTrue(list((cfg_root / 'my_attachments').iterdir()))
+            self.assertTrue(
+                list((cfg_root / 'my_backups').glob('backup_*.zip'))
+            )
+            self.assertTrue(
+                list((cfg_root / 'my_exports').glob('export_*.json'))
+            )
+            self.assertEqual(
+                [p.name for p in work_cwd.iterdir()], ['sample.txt']
+            )
+
+            custom_zip = root_path / 'cli_custom.zip'
+            b1 = run_peb('backup', '--output', str(custom_zip))
+            self.assertEqual(b1.returncode, 0, b1.stderr)
+            self.assertIn(f'Backup created at {custom_zip}', b1.stdout)
+            first_bytes = custom_zip.read_bytes()
+
+            b2 = run_peb('backup', '--output', str(custom_zip))
+            self.assertEqual(b2.returncode, 1)
+            self.assertIn('already exists', b2.stdout)
+            self.assertEqual(custom_zip.read_bytes(), first_bytes)
+
+            b3 = run_peb('backup', '--output', str(custom_zip), '--overwrite')
+            self.assertEqual(b3.returncode, 0, b3.stderr)
+            self.assertIn(f'Backup created at {custom_zip}', b3.stdout)
+
+            (cfg_root / 'nested' / 'lab.db').unlink()
+            shutil.rmtree(str(cfg_root / 'my_attachments'))
+            rst = run_peb('restore', '--backup-file', str(custom_zip))
+            self.assertEqual(rst.returncode, 0, rst.stderr)
+            self.assertIn('Restore completed successfully', rst.stdout)
+
+            listed = run_peb('list-entries', '--notebook', 'CliS8NB')
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertIn('CliS8Entry', listed.stdout)
+            restored_atts = list((cfg_root / 'my_attachments').iterdir())
+            self.assertEqual(len(restored_atts), 1)
+            self.assertEqual(
+                restored_atts[0].read_text(encoding='utf-8'),
+                'cli-s8-payload'
+            )
+            self.assertEqual(
+                [p.name for p in work_cwd.iterdir()], ['sample.txt']
+            )
+
+    def test_step9_subprocess_api_json_and_cli_exit_codes(self):
+        """Subprocess --api emits JSON; CLI and --api exit 1 on errors."""
+        repo_dir = Path(__file__).resolve().parent
+        peb_py = str(repo_dir / 'peb.py')
+
+        with tempfile.TemporaryDirectory(prefix='projeb_s9_') as root:
+            root_path = Path(root)
+            cfg_file = root_path / 's9_config.ini'
+            cfg_file.write_text(
+                '[database]\nfile = s9.db\n'
+                '[attachments]\ndir = att\n'
+                '[backup]\ndir = bak\n'
+                '[export]\ndir = exp\n',
+                encoding='utf-8'
+            )
+            env = os.environ.copy()
+            env['PROJEB_CONFIG'] = str(cfg_file)
+
+            def run_peb(*cli_args, custom_env=None):
+                return subprocess.run(
+                    [sys.executable, peb_py] + list(cli_args),
+                    cwd=str(root_path),
+                    env=custom_env if custom_env is not None else env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    timeout=15
+                )
+
+            def assert_api_json(proc, expected_rc):
+                self.assertEqual(
+                    proc.returncode,
+                    expected_rc,
+                    f'rc={proc.returncode} stdout={proc.stdout!r} '
+                    f'stderr={proc.stderr!r}'
+                )
+                payload = json.loads(proc.stdout)
+                self.assertEqual(list(payload.keys()), ['data', 'message'])
+                if expected_rc == 0:
+                    self.assertIsNotNone(payload['data'])
+                else:
+                    self.assertIsNone(payload['data'])
+                return payload
+
+            # 1. --api version & help emit valid JSON and exit 0
+            ver = assert_api_json(run_peb('--api', 'version'), 0)
+            self.assertEqual(ver['data']['version'], '0.3.0')
+            hlp = assert_api_json(run_peb('--api', 'help'), 0)
+            self.assertIn('usage', hlp['data'])
+
+            # 2. --api full lifecycle including export/import/backup/restore
+            assert_api_json(run_peb('--api', 'init'), 0)
+            nb = assert_api_json(
+                run_peb(
+                    '--api', 'create-notebook', '--name', 'ApiNB',
+                    '--description', 'd'
+                ),
+                0
+            )
+            self.assertEqual(nb['data']['id'], 1)
+            assert_api_json(
+                run_peb(
+                    '--api', 'create-entry', '--notebook', 'ApiNB',
+                    '--title', 'ApiEntry', '--content', 'Hello',
+                    '--tags', 't1,t2'
+                ),
+                0
+            )
+            mrg = assert_api_json(
+                run_peb('--api', 'merge-tags', '--tags', 't1,t2',
+                        '--new-tag', 't_merged'),
+                0
+            )
+            self.assertEqual(mrg['data']['name'], 't_merged')
+
+            exp_out = root_path / 'api_export.json'
+            exp = assert_api_json(
+                run_peb('--api', 'export', '--output', str(exp_out)), 0
+            )
+            self.assertEqual(exp['data']['path'], str(exp_out))
+
+            # Duplicate import emits warning to stderr without breaking JSON
+            imp_proc = run_peb('--api', 'import', '--file', str(exp_out))
+            imp = assert_api_json(imp_proc, 0)
+            self.assertEqual(imp['data']['skipped_entries'], 1)
+            self.assertIn('Warning: Skipped duplicate', imp_proc.stderr)
+
+            bak_out = root_path / 'api_backup.zip'
+            bak = assert_api_json(
+                run_peb('--api', 'backup', '--output', str(bak_out)), 0
+            )
+            self.assertEqual(bak['data']['path'], str(bak_out))
+
+            rst = assert_api_json(
+                run_peb('--api', 'restore', '--backup-file', str(bak_out)), 0
+            )
+            self.assertEqual(rst['data']['backup_file'], str(bak_out))
+
+            # 3. --api failure cases exit 1 with valid JSON & data=None
+            assert_api_json(run_peb('--api'), 1)
+            assert_api_json(run_peb('--api', 'create-notebook'), 1)
+            dup_nb = assert_api_json(
+                run_peb('--api', 'create-notebook', '--name', 'ApiNB'), 1
+            )
+            self.assertIn('Failed', dup_nb['message'])
+            assert_api_json(
+                run_peb('--api', 'export', '--output', str(exp_out)), 1
+            )
+            assert_api_json(
+                run_peb('--api', 'backup', '--output', str(bak_out)), 1
+            )
+            assert_api_json(
+                run_peb('--api', 'restore', '--backup-file', 'missing.zip'), 1
+            )
+
+            # 4. Invalid PROJEB_CONFIG: clean CLI stderr & valid --api JSON
+            bad_env = env.copy()
+            bad_env['PROJEB_CONFIG'] = str(root_path / 'missing_cfg.ini')
+            api_bad_cfg = assert_api_json(
+                run_peb('--api', 'list-notebooks', custom_env=bad_env), 1
+            )
+            self.assertIn('Could not read configuration file',
+                          api_bad_cfg['message'])
+
+            cli_bad_cfg = run_peb('list-notebooks', custom_env=bad_env)
+            self.assertEqual(cli_bad_cfg.returncode, 1)
+            self.assertEqual(cli_bad_cfg.stdout, '')
+            self.assertIn('Error:', cli_bad_cfg.stderr)
+            self.assertNotIn('Traceback', cli_bad_cfg.stderr)
+
+            # 5. CLI mode exits 1 on command failures
+            cli_dup = run_peb('create-notebook', '--name', 'ApiNB')
+            self.assertEqual(cli_dup.returncode, 1)
+            cli_missing = run_peb('delete-tag', '--tag', 'no_such_tag')
+            self.assertEqual(cli_missing.returncode, 1)
+
+            # 6. Trailing --api after subcommand is a normal CLI parse error
+            cli_trailing_api = run_peb(
+                'create-notebook', '--name', 'TrailNB', '--api'
+            )
+            self.assertEqual(cli_trailing_api.returncode, 2)
+            self.assertEqual(cli_trailing_api.stdout, '')
+            self.assertIn('unrecognized arguments', cli_trailing_api.stderr)
 
 if __name__ == '__main__':
     unittest.main()

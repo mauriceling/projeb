@@ -271,7 +271,7 @@ class Database:
             self.conn = sqlite3.connect(self.db_file)
             return self.conn
         except sqlite3.Error as e:
-            print(f"Error connecting to database: {e}")
+            sys.stderr.write(f"Error connecting to database: {e}\n")
             self.conn = None
             return None
 
@@ -381,23 +381,22 @@ class Database:
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error creating notebook: {e}")
+            sys.stderr.write(f"Error creating notebook: {e}\n")
             return None
 
     def get_notebooks(self):
-        """Get all notebooks."""
+        """Get all notebooks.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         sql = """SELECT id, name, description, created_at, status 
                  FROM notebooks ORDER BY created_at DESC"""
         conn = self.connect()
         if conn is None:
-            return []
-        try:
-            cur = conn.cursor()
-            cur.execute(sql)
-            return cur.fetchall()
-        except sqlite3.Error as e:
-            print(f"Error getting notebooks: {e}")
-            return []
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql)
+        return cur.fetchall()
 
     def _store_attachment(self, cur, entry_id, note_id, file_path):
         """Copy an attachment into storage and insert its metadata row."""
@@ -594,7 +593,7 @@ class Database:
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error creating tag: {e}")
+            sys.stderr.write(f"Error creating tag: {e}\n")
             return None
 
     def _add_link(self, table, owner_col, owner_table, owner_id, tag_id):
@@ -623,7 +622,7 @@ class Database:
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error adding tag link: {e}")
+            sys.stderr.write(f"Error adding tag link: {e}\n")
             return False
 
     def add_tag_to_entry(self, entry_id, tag_id):
@@ -667,20 +666,19 @@ class Database:
         return self._remove_link("note_tags", "note_id", note_id, tag_id)
 
     def get_tags(self):
-        """Get all tags."""
+        """Get all tags.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         sql = """SELECT id, name, description 
                  FROM tags 
                  ORDER BY name"""
         conn = self.connect()
         if conn is None:
-            return []
-        try:
-            cur = conn.cursor()
-            cur.execute(sql)
-            return cur.fetchall()
-        except sqlite3.Error as e:
-            print(f"Error getting tags: {e}")
-            return []
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql)
+        return cur.fetchall()
 
     def get_entry_tags(self, entry_id):
         """Get all tags for an entry."""
@@ -697,7 +695,7 @@ class Database:
             cur.execute(sql, (entry_id,))
             return cur.fetchall()
         except sqlite3.Error as e:
-            print(f"Error getting entry tags: {e}")
+            sys.stderr.write(f"Error getting entry tags: {e}\n")
             return []
 
     def get_note_tags(self, note_id):
@@ -715,7 +713,7 @@ class Database:
             cur.execute(sql, (note_id,))
             return cur.fetchall()
         except sqlite3.Error as e:
-            print(f"Error getting note tags: {e}")
+            sys.stderr.write(f"Error getting note tags: {e}\n")
             return []
 
     def search_by_tag(self, tag_id):
@@ -743,7 +741,7 @@ class Database:
             
             return {'entries': entries, 'notes': notes}
         except sqlite3.Error as e:
-            print(f"Error searching by tag: {e}")
+            sys.stderr.write(f"Error searching by tag: {e}\n")
             return {'entries': [], 'notes': []}
 
     def get_entries(self, notebook_id=None, tag_id=None):
@@ -780,20 +778,19 @@ class Database:
         return cur.fetchall()
 
     def get_notes(self, entry_id):
-        """Get all notes for an entry."""
+        """Get all notes for an entry.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         sql = """SELECT * FROM notes
                  WHERE entry_id = ?
                  ORDER BY created_at DESC"""
         conn = self.connect()
         if conn is None:
-            return []
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (entry_id,))
-            return cur.fetchall()
-        except sqlite3.Error as e:
-            print(f"Error getting notes: {e}")
-            return []
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql, (entry_id,))
+        return cur.fetchall()
 
     def search(self, query, tag_id=None):
         """Search entries and notes by content with optional tag filter.
@@ -902,8 +899,10 @@ class Database:
             cur.execute(self._TAG_BY_NAME_SQL.format(cols="id"),
                         (normalized_new_name,) * 3)
             if cur.fetchone():
-                print(f"Error merging tags: tag '{normalized_new_name}' "
-                      "already exists")
+                sys.stderr.write(
+                    f"Error merging tags: tag '{normalized_new_name}' "
+                    "already exists\n"
+                )
                 return None
 
             # Preserve source descriptions on the new tag
@@ -950,7 +949,7 @@ class Database:
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error merging tags: {e}")
+            sys.stderr.write(f"Error merging tags: {e}\n")
             return None
 
     def update_notebook_status(self, notebook_id, status):
@@ -1066,7 +1065,7 @@ class Database:
             cur.execute(sql, (name,))
             return cur.fetchone()
         except sqlite3.Error as e:
-            print(f"Error getting notebook: {e}")
+            sys.stderr.write(f"Error getting notebook: {e}\n")
             return None
 
     def get_notebook_by_id(self, notebook_id):
@@ -1115,7 +1114,7 @@ class Database:
             cur.execute(sql, (notebook_id, title))
             return cur.fetchone()
         except sqlite3.Error as e:
-            print(f"Error getting entry: {e}")
+            sys.stderr.write(f"Error getting entry: {e}\n")
             return None
 
     def get_entry_by_id(self, entry_id):
@@ -1134,8 +1133,11 @@ class Database:
             return None
 
     def get_attachments(self, entry_id=None, note_id=None):
-        """Get attachments for an entry or note."""
-        if entry_id:
+        """Get attachments for an entry or note.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
+        if entry_id is not None:
             sql = """SELECT * FROM attachments
                      WHERE entry_id = ?
                      ORDER BY created_at DESC"""
@@ -1145,17 +1147,13 @@ class Database:
                      WHERE note_id = ?
                      ORDER BY created_at DESC"""
             params = (note_id,)
-            
+
         conn = self.connect()
         if conn is None:
-            return []
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, params)
-            return cur.fetchall()
-        except sqlite3.Error as e:
-            print(f"Error getting attachments: {e}")
-            return []
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        return cur.fetchall()
 
     def get_tag_by_name(self, name):
         """Get tag by name."""
@@ -1173,7 +1171,7 @@ class Database:
             cur.execute(sql, (normalized_name,) * 3)
             return cur.fetchone()
         except sqlite3.Error as e:
-            print(f"Error getting tag: {e}")
+            sys.stderr.write(f"Error getting tag: {e}\n")
             return None
 
     def get_tag_by_id(self, tag_id):
@@ -1190,7 +1188,7 @@ class Database:
             cur.execute(sql, (tag_id,))
             return cur.fetchone()
         except sqlite3.Error as e:
-            print(f"Error getting tag: {e}")
+            sys.stderr.write(f"Error getting tag: {e}\n")
             return None
 
     def get_export_data(self):
