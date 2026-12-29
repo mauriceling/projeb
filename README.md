@@ -45,7 +45,7 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 ### Data Management
 - Lossless JSON export (default timestamped file or custom `--output` path)
 - Atomic JSON import with relationship remapping
-- ZIP backup and restore (database + attachments)
+- ZIP backup and restore (database + attachments; default timestamped file or custom `--output` path)
 - Data integrity protection
 
 ## Installation
@@ -63,7 +63,7 @@ pip install -r requirements.txt
 
 ## Configuration
 
-The system reads `configuration.ini` by default. You can point ProjEB to an alternate configuration file by setting the `PROJEB_CONFIG` environment variable.
+The system reads `configuration.ini` by default. You can point ProjEB to an alternate configuration file by setting the `PROJEB_CONFIG` environment variable. Relative paths in `configuration.ini` (`[database] file`, `[attachments] dir`, `[backup] dir`, `[export] dir`) are resolved relative to the configuration file's directory rather than the current working directory.
 
 ```ini
 [database]
@@ -201,9 +201,10 @@ python peb.py export --output "export_data.json"
 python peb.py import --file "export_data.json"
 ```
 
-3. Create a ZIP backup (saved into the configured `[backup] dir`):
+3. Create a ZIP backup (into the configured `[backup] dir`, or a custom `--output` path resolved against the current directory; pass `--overwrite` to replace an existing `--output` file; the output may not be the active database or inside the attachments directory, and a same-second default backup is refused rather than replaced):
 ```bash
 python peb.py backup
+python peb.py backup --output "custom_backup.zip"
 ```
 
 4. Restore from a ZIP backup:
@@ -256,7 +257,7 @@ projeb/
 
 ## Requirements
 
-- Python 3.6 or later
+- Python 3.7 or later
 - SQLite3 (Python Standard Library)
 - Dependencies listed in `requirements.txt` (`tabulate==0.9.0`)
 
