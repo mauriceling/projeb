@@ -35,6 +35,8 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 - Secure attachment handling
 - Automatic UUID-based file renaming on storage
 - Original filename preservation in SQLite metadata
+- Repeatable `--attachment <path>` support (safe for paths containing commas) alongside `--attachments`
+- Attachment retrieval commands: `list-attachments`, `export-attachment`, and `open-attachment`
 - Organized storage structure
 
 ### Search Capabilities
@@ -45,7 +47,7 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 ### Data Management
 - Lossless JSON export (default timestamped file or custom `--output` path)
 - Atomic JSON import with relationship remapping
-- ZIP backup and restore (database + attachments)
+- ZIP backup and restore (database + attachments; default timestamped file or custom `--output` path)
 - Data integrity protection
 
 ## Installation
@@ -63,7 +65,7 @@ pip install -r requirements.txt
 
 ## Configuration
 
-The system reads `configuration.ini` by default. You can point ProjEB to an alternate configuration file by setting the `PROJEB_CONFIG` environment variable.
+The system reads `configuration.ini` by default. You can point ProjEB to an alternate configuration file by setting the `PROJEB_CONFIG` environment variable. Relative paths in `configuration.ini` (`[database] file`, `[attachments] dir`, `[backup] dir`, `[export] dir`) are resolved relative to the configuration file's directory rather than the current working directory.
 
 ```ini
 [database]
@@ -127,12 +129,12 @@ Entries can be added to `active` notebooks using `--notebook <name>` or `--noteb
 python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 001" --content "Initial setup" --tags "setup,test"
 ```
 
-2. Create an entry with attachments:
+2. Create an entry with attachments (comma-separated `--attachments` or repeatable `--attachment`):
 ```bash
 python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 002" --content "Results analysis" --attachments "data.csv,results.png" --tags "validation,analysis"
 ```
 
-3. List entries (optionally filtered by notebook and/or tag):
+3. List entries (optionally filtered by notebook and/or tag; includes `Attachments` counts):
 ```bash
 python peb.py list-entries --notebook "Lab Work 2025"
 python peb.py list-entries --notebook "Lab Work 2025" --tag "analysis"
@@ -140,17 +142,33 @@ python peb.py list-entries --notebook "Lab Work 2025" --tag "analysis"
 
 ### Note Management
 
-Notes can target an entry via `--notebook` (or `--notebook-id`) + `--entry`, or directly via `--entry-id <int>`, with optional `--attachments` and `--tags`.
+Notes can target an entry via `--notebook` (or `--notebook-id`) + `--entry`, or directly via `--entry-id <int>`, with optional `--attachment` / `--attachments` and `--tags`.
 
 1. Add a note to an entry:
 ```bash
-python peb.py create-note --notebook "Lab Work 2025" --entry "Experiment 001" --content "Updated protocol" --tags "protocol"
+python peb.py create-note --notebook "Lab Work 2025" --entry "Experiment 001" --content "Updated protocol" --attachment "data.csv" --tags "protocol"
 ```
 
-2. List notes for an entry:
+2. List notes for an entry (includes `Attachments` counts):
 ```bash
 python peb.py list-notes --notebook "Lab Work 2025" --entry "Experiment 001"
 ```
+
+### Attachment Retrieval
+
+1. List attachments for an entry (`--entry-id` or `--notebook`/`--notebook-id` + `--entry`) or a note (`--note-id`):
+```bash
+python peb.py list-attachments --notebook "Lab Work 2025" --entry "Experiment 002"
+python peb.py list-attachments --note-id 1
+```
+
+2. Export a stored attachment by ID (to `[export] dir` or `--output`; pass `--overwrite` to replace an existing file):
+```bash
+python peb.py export-attachment --id 1
+python peb.py export-attachment --id 1 --output "exported_results.png" --overwrite
+```
+
+3. Open a stored attachment by ID with the system default application using `python peb.py open-attachment --id 1`.
 
 ### Tag Operations
 
@@ -201,9 +219,10 @@ python peb.py export --output "export_data.json"
 python peb.py import --file "export_data.json"
 ```
 
-3. Create a ZIP backup (saved into the configured `[backup] dir`):
+3. Create a ZIP backup (into the configured `[backup] dir`, or a custom `--output` path resolved against the current directory; pass `--overwrite` to replace an existing `--output` file; the output may not be the active database or inside the attachments directory, and a same-second default backup is refused rather than replaced):
 ```bash
 python peb.py backup
+python peb.py backup --output "custom_backup.zip"
 ```
 
 4. Restore from a ZIP backup:
@@ -228,8 +247,8 @@ use_peb.bat
 ## API Mode
 
 ProjEB can run in two modes:
-- CLI mode (default): Results displayed on screen
-- API mode: Returns `{"message": ..., "data": ...}` when called programmatically (`ProjEB(api_mode=True)`), and exits `0` on success (`data is not None`) or `1` on failure when invoked from the CLI:
+- **CLI mode (default):** Results displayed on screen; exits `0` on success and `1` on command or configuration failures (writing configuration and database diagnostics to `stderr` without raw Python tracebacks).
+- **API mode:** Returns `{"message": ..., "data": ...}` when called programmatically (`ProjEB(api_mode=True)`). When invoked as a subprocess via `--api`, emits deterministic JSON (`{"data": ..., "message": ...}`) to `stdout`, writes warnings and error diagnostics only to `stderr`, and exits `0` on success (`data` is non-null) or `1` on failure (`data` is `null`) across all subcommands:
 ```bash
 python peb.py --api <command>
 ```
@@ -256,7 +275,7 @@ projeb/
 
 ## Requirements
 
-- Python 3.6 or later
+- Python 3.7 or later
 - SQLite3 (Python Standard Library)
 - Dependencies listed in `requirements.txt` (`tabulate==0.9.0`)
 
