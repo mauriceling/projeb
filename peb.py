@@ -9,10 +9,11 @@ from datetime import datetime
 from tabulate import tabulate
 import json
 import shutil
+import subprocess
 import tempfile
 import zipfile
 
-PROJEB_VERSION = "0.3.0"
+PROJEB_VERSION = "0.4.0"
 
 
 def _emit_api_json(payload):
@@ -179,11 +180,21 @@ class ProjEB:
 
     def create_notebook(self, args):
         """Create a new notebook"""
-        notebook_id = self.db.create_notebook(args.name, args.description)
+        name = getattr(args, 'name', None)
+        if not isinstance(name, str) or not name.strip():
+            return self._output(
+                "Failed to create notebook: Notebook name cannot be empty",
+                None,
+            )
+        notebook_id = self.db.create_notebook(
+            name.strip(), getattr(args, 'description', '')
+        )
         data = {'id': notebook_id} if notebook_id else None
         return self._output(
-            "Notebook created successfully" if notebook_id else "Failed to create notebook",
-            data
+            "Notebook created successfully"
+            if notebook_id
+            else "Failed to create notebook",
+            data,
         )
 
     def list_notebooks(self, args):
@@ -244,11 +255,22 @@ class ProjEB:
                 failed.append(tag_name)
         return failed
 
-    def _parse_attachments(self, attachments_csv):
-        """Parse comma-separated attachment paths, stripping whitespace."""
-        if not attachments_csv:
-            return None
-        paths = [p.strip() for p in str(attachments_csv).split(',') if p.strip()]
+    def _parse_attachments(
+        self, attachments_csv=None, attachment_list=None
+    ):
+        """Parse CSV --attachments and repeatable --attachment paths."""
+        paths = []
+        if attachments_csv:
+            paths.extend(
+                p.strip()
+                for p in str(attachments_csv).split(',')
+                if p.strip()
+            )
+        if attachment_list:
+            for item in attachment_list:
+                if item is None or not str(item).strip():
+                    raise ValueError("Attachment path cannot be empty")
+                paths.append(str(item).strip())
         return paths if paths else None
 
     def _find_missing_attachment(self, attachments):
@@ -258,6 +280,70 @@ class ProjEB:
                 return attachment
         return None
 
+    def _safe_attachment_path(self, stored_name):
+        """Resolve stored_name inside attachments_dir or return None."""
+        if not isinstance(stored_name, str) or not stored_name.strip():
+            return None
+        if '\x00' in stored_name:
+            return None
+        rel = Path(stored_name)
+        if rel.is_absolute() or rel.drive or '..' in rel.parts:
+            return None
+        base = Path(self.config['attachments']['dir']).resolve()
+        candidate = (base / rel).resolve()
+        try:
+            if os.path.commonpath([str(base), str(candidate)]) != str(base):
+                return None
+        except ValueError:
+            return None
+        if candidate == base:
+            return None
+        return candidate
+
+    def _resolve_attachment(self, attachment_id):
+        """Resolve attachment row and verified file path by integer ID."""
+        if (
+            not isinstance(attachment_id, int)
+            or isinstance(attachment_id, bool)
+        ):
+            return None, None, "Attachment ID must be an integer"
+        try:
+            row = self.db.get_attachment_by_id(attachment_id)
+        except sqlite3.Error as e:
+            return None, None, str(e)
+        if row is None:
+            return None, None, f"Attachment ID {attachment_id} not found"
+        stored_path = self._safe_attachment_path(row[2])
+        if stored_path is None:
+            return None, None, f"Unsafe stored attachment path: {row[2]}"
+        if not stored_path.is_file():
+            return (
+                None,
+                None,
+                f"Stored attachment file is missing on disk: {row[2]}",
+            )
+        return row, stored_path, None
+
+    def _launch_file(self, file_path):
+        """Open a file with the OS default application."""
+        if sys.platform == 'win32':
+            os.startfile(str(file_path))
+            return
+        opener = 'open' if sys.platform == 'darwin' else 'xdg-open'
+        res = subprocess.run(
+            [opener, str(file_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        if res.returncode != 0:
+            detail = res.stderr.decode('utf-8', errors='replace').strip()
+            suffix = f": {detail}" if detail else ""
+            raise OSError(
+                f"Launcher '{opener}' exited with status "
+                f"{res.returncode}{suffix}"
+            )
+
     def _resolve_notebook(self, notebook_name=None, notebook_id=None):
         """Resolve a notebook by name and/or ID; return (row, error_msg)."""
         has_name = notebook_name is not None and str(notebook_name).strip() != ''
@@ -265,17 +351,20 @@ class ProjEB:
         if not has_name and not has_id:
             return None, "Must specify --notebook or --notebook-id"
 
-        nb_by_name = None
-        if has_name:
-            nb_by_name = self.db.get_notebook_by_name(str(notebook_name))
-            if nb_by_name is None:
-                return None, f"Notebook '{notebook_name}' not found"
+        try:
+            nb_by_name = None
+            if has_name:
+                nb_by_name = self.db.get_notebook_by_name(str(notebook_name))
+                if nb_by_name is None:
+                    return None, f"Notebook '{notebook_name}' not found"
 
-        nb_by_id = None
-        if has_id:
-            nb_by_id = self.db.get_notebook_by_id(notebook_id)
-            if nb_by_id is None:
-                return None, f"Notebook ID {notebook_id} not found"
+            nb_by_id = None
+            if has_id:
+                nb_by_id = self.db.get_notebook_by_id(notebook_id)
+                if nb_by_id is None:
+                    return None, f"Notebook ID {notebook_id} not found"
+        except sqlite3.Error as e:
+            return None, str(e)
 
         if nb_by_name is not None and nb_by_id is not None:
             if nb_by_name[0] != nb_by_id[0]:
@@ -309,7 +398,10 @@ class ProjEB:
                 "with --entry, not both"
             )
         if has_id:
-            entry = self.db.get_entry_by_id(entry_id)
+            try:
+                entry = self.db.get_entry_by_id(entry_id)
+            except sqlite3.Error as e:
+                return None, str(e)
             if entry is None:
                 return None, f"Entry ID {entry_id} not found"
             return entry, None
@@ -329,7 +421,10 @@ class ProjEB:
         if nb_err:
             return None, nb_err
 
-        entry = self.db.get_entry_by_title(notebook[0], str(entry_title))
+        try:
+            entry = self.db.get_entry_by_title(notebook[0], str(entry_title))
+        except sqlite3.Error as e:
+            return None, str(e)
         if entry is None:
             return (
                 None,
@@ -379,7 +474,11 @@ class ProjEB:
                 None
             )
         new_name = str(raw_new).strip()
-        if self.db.get_notebook_by_name(new_name):
+        try:
+            existing_nb = self.db.get_notebook_by_name(new_name)
+        except sqlite3.Error as e:
+            return self._output(f"Failed to rename notebook: {e}", None)
+        if existing_nb:
             return self._output(
                 f"Failed to rename notebook: Notebook '{new_name}' "
                 "already exists",
@@ -447,6 +546,9 @@ class ProjEB:
             entries = self.db.get_entries(
                 notebook_id=notebook_id, tag_id=tag_id
             )
+            counts = self.db.get_attachment_counts(
+                entry_ids=[entry[0] for entry in entries]
+            )
         except sqlite3.Error as e:
             return self._output(f"Failed to list entries: {e}", None)
         formatted_entries = []
@@ -456,12 +558,19 @@ class ProjEB:
                 'NotebookID': entry[1],
                 'Title': entry[2],
                 'Content': entry[3],
-                'Created': entry[4]
+                'Created': entry[4],
+                'Attachments': counts.get(entry[0], 0),
             })
         return self._output("Entries:", formatted_entries)
 
     def create_entry(self, args):
-        """Create a new entry in an active notebook"""
+        """Create a new entry in an active notebook."""
+        title = getattr(args, 'title', None)
+        if not isinstance(title, str) or not title.strip():
+            return self._output(
+                "Failed to create entry: Entry title cannot be empty",
+                None,
+            )
         notebook, err = self._resolve_notebook(
             getattr(args, 'notebook', None),
             getattr(args, 'notebook_id', None)
@@ -475,10 +584,15 @@ class ProjEB:
                 None
             )
         notebook_id = notebook[0]
-        
-        attachments = self._parse_attachments(args.attachments)
-        
-        # Verify attachments exist before writing to the database
+
+        try:
+            attachments = self._parse_attachments(
+                getattr(args, 'attachments', None),
+                getattr(args, 'attachment', None),
+            )
+        except ValueError as e:
+            return self._output(f"Failed to create entry: {e}", None)
+
         if attachments:
             missing = self._find_missing_attachment(attachments)
             if missing is not None:
@@ -486,11 +600,10 @@ class ProjEB:
                     f"Failed to create entry: Attachment not found: {missing}",
                     None
                 )
-        
-        # Create entry
+
         entry_id = self.db.create_entry(
             notebook_id,
-            args.title,
+            title.strip(),
             args.content,
             attachments
         )
@@ -565,7 +678,10 @@ class ProjEB:
         if err:
             return self._output(f"Failed to create note: {err}", None)
         entry_id = entry[0]
-        notebook = self.db.get_notebook_by_id(entry[1])
+        try:
+            notebook = self.db.get_notebook_by_id(entry[1])
+        except sqlite3.Error as e:
+            return self._output(f"Failed to create note: {e}", None)
         if notebook is not None and notebook[4] != 'active':
             return self._output(
                 f"Failed to create note: Notebook '{notebook[1]}' "
@@ -573,7 +689,13 @@ class ProjEB:
                 None
             )
 
-        attachments = self._parse_attachments(args.attachments)
+        try:
+            attachments = self._parse_attachments(
+                getattr(args, 'attachments', None),
+                getattr(args, 'attachment', None),
+            )
+        except ValueError as e:
+            return self._output(f"Failed to create note: {e}", None)
         if attachments:
             missing = self._find_missing_attachment(attachments)
             if missing is not None:
@@ -612,6 +734,9 @@ class ProjEB:
             return self._output(f"Failed to list notes: {err}", None)
         try:
             notes = self.db.get_notes(entry[0])
+            counts = self.db.get_attachment_counts(
+                note_ids=[note[0] for note in notes]
+            )
         except sqlite3.Error as e:
             return self._output(f"Failed to list notes: {e}", None)
         formatted_notes = []
@@ -620,9 +745,202 @@ class ProjEB:
                 'ID': note[0],
                 'EntryID': note[1],
                 'Content': note[2],
-                'Created': note[3]
+                'Created': note[3],
+                'Attachments': counts.get(note[0], 0),
             })
         return self._output("Notes:", formatted_notes)
+
+    def list_attachments(self, args):
+        """List attachments for an entry or note."""
+        note_id = getattr(args, 'note_id', None)
+        entry_id_arg = getattr(args, 'entry_id', None)
+        nb_name = getattr(args, 'notebook', None)
+        nb_id = getattr(args, 'notebook_id', None)
+        entry_title = getattr(args, 'entry', None)
+        has_entry_args = (
+            entry_id_arg is not None
+            or (nb_name is not None and str(nb_name).strip() != '')
+            or nb_id is not None
+            or (entry_title is not None and str(entry_title).strip() != '')
+        )
+
+        if note_id is not None and has_entry_args:
+            return self._output(
+                "Failed to list attachments: Specify either an entry target "
+                "or --note-id, not both",
+                None,
+            )
+
+        target_entry_id = None
+        target_note_id = None
+        if note_id is not None:
+            try:
+                note_row = self.db.get_note_by_id(note_id)
+            except sqlite3.Error as e:
+                return self._output(
+                    f"Failed to list attachments: {e}", None
+                )
+            if note_row is None:
+                return self._output(
+                    f"Failed to list attachments: Note ID {note_id} not found",
+                    None,
+                )
+            target_note_id = note_id
+        else:
+            entry, err = self._resolve_entry(
+                entry_id_arg, nb_name, nb_id, entry_title
+            )
+            if err:
+                return self._output(
+                    f"Failed to list attachments: {err}", None
+                )
+            target_entry_id = entry[0]
+
+        try:
+            rows = self.db.get_attachments(
+                entry_id=target_entry_id, note_id=target_note_id
+            )
+        except sqlite3.Error as e:
+            return self._output(f"Failed to list attachments: {e}", None)
+
+        formatted = []
+        for row in rows:
+            formatted.append({
+                'ID': row[0],
+                'OriginalName': row[1],
+                'StoredName': row[2],
+                'EntryID': row[3],
+                'NoteID': row[4],
+                'Created': row[5],
+            })
+        return self._output("Attachments:", formatted)
+
+    def export_attachment(self, args):
+        """Copy a stored attachment by ID to an output path safely."""
+        row, stored_path, err = self._resolve_attachment(
+            getattr(args, 'id', None)
+        )
+        if err:
+            return self._output(f"Failed to export attachment: {err}", None)
+
+        raw_orig = '' if row[1] is None else str(row[1])
+        orig_name = Path(raw_orig).name if '\x00' not in raw_orig else ''
+        if not orig_name or orig_name in ('.', '..'):
+            orig_name = Path(row[2]).name
+
+        output_arg = getattr(args, 'output', None)
+        if output_arg is not None:
+            if (
+                not isinstance(output_arg, (str, Path))
+                or not str(output_arg).strip()
+            ):
+                return self._output(
+                    "Failed to export attachment: "
+                    "Output file path cannot be empty",
+                    None,
+                )
+            raw_output = str(output_arg).strip()
+            if '\x00' in raw_output:
+                return self._output(
+                    "Failed to export attachment: "
+                    "Output path contains NUL byte",
+                    None,
+                )
+            out_path = Path(raw_output)
+            if out_path.drive and not out_path.is_absolute():
+                return self._output(
+                    "Failed to export attachment: Drive-relative output path "
+                    f"'{out_path}' is not allowed",
+                    None,
+                )
+            dest = out_path / orig_name if out_path.is_dir() else out_path
+        else:
+            dest = Path(self.config['export']['dir']) / orig_name
+
+        if dest.exists() and dest.is_dir():
+            return self._output(
+                f"Failed to export attachment: Output path is a directory: "
+                f"{dest}",
+                None,
+            )
+
+        abs_dest = dest.resolve()
+        abs_db = Path(self.config['database']['file']).resolve()
+        if abs_dest == abs_db:
+            return self._output(
+                f"Failed to export attachment: Output path '{dest}' "
+                "cannot overwrite active database",
+                None,
+            )
+        abs_att = Path(self.config['attachments']['dir']).resolve()
+        if abs_dest == abs_att or abs_att in abs_dest.parents:
+            return self._output(
+                f"Failed to export attachment: Output path '{dest}' "
+                "cannot be inside attachments directory",
+                None,
+            )
+
+        overwrite = bool(getattr(args, 'overwrite', False))
+        if dest.exists() and not overwrite:
+            return self._output(
+                f"Failed to export attachment: Output file already exists: "
+                f"{dest} (use --overwrite to replace)",
+                None,
+            )
+
+        tmp_path = None
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix='.peb_att_', dir=str(dest.parent)
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            shutil.copyfile(str(stored_path), str(tmp_path))
+            os.replace(str(tmp_path), str(dest))
+            tmp_path = None
+            size = dest.stat().st_size
+        except OSError as e:
+            return self._output(f"Failed to export attachment: {e}", None)
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                _safe_unlink(tmp_path)
+                if tmp_path.exists():
+                    sys.stderr.write(
+                        f"Warning: could not remove temp file {tmp_path}\n"
+                    )
+
+        return self._output(
+            f"Attachment exported successfully to {dest}",
+            {
+                'id': row[0],
+                'original_name': row[1],
+                'stored_name': row[2],
+                'output_path': str(dest),
+                'size': size,
+            },
+        )
+
+    def open_attachment(self, args):
+        """Open a stored attachment by ID with the OS default handler."""
+        row, stored_path, err = self._resolve_attachment(
+            getattr(args, 'id', None)
+        )
+        if err:
+            return self._output(f"Failed to open attachment: {err}", None)
+        try:
+            self._launch_file(stored_path)
+        except OSError as e:
+            return self._output(f"Failed to open attachment: {e}", None)
+        return self._output(
+            f"Opened attachment {row[1]}",
+            {
+                'id': row[0],
+                'original_name': row[1],
+                'stored_name': row[2],
+                'path': str(stored_path),
+            },
+        )
 
     def search(self, args):
         """Search entries and notes"""
@@ -733,10 +1051,11 @@ class ProjEB:
             return self._output(f"Export failed: {str(e)}", None)
         finally:
             if tmp_path is not None and tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+                _safe_unlink(tmp_path)
+                if tmp_path.exists():
+                    sys.stderr.write(
+                        f"Warning: could not remove temp file {tmp_path}\n"
+                    )
 
     def import_data(self, args):
         """Import data from JSON file"""
@@ -1229,7 +1548,11 @@ class ProjEB:
             )
 
         if note_id is not None:
-            if self.db.get_note_by_id(note_id) is None:
+            try:
+                note_row = self.db.get_note_by_id(note_id)
+            except sqlite3.Error as e:
+                return self._output(f"Failed to add tag: {e}", None)
+            if note_row is None:
                 return self._output(
                     f"Failed to add tag: Note ID {note_id} not found",
                     None
@@ -1285,7 +1608,11 @@ class ProjEB:
             )
 
         if note_id is not None:
-            if self.db.get_note_by_id(note_id) is None:
+            try:
+                note_row = self.db.get_note_by_id(note_id)
+            except sqlite3.Error as e:
+                return self._output(f"Failed to remove tag: {e}", None)
+            if note_row is None:
                 return self._output(
                     f"Failed to remove tag: Note ID {note_id} not found",
                     None
@@ -1362,6 +1689,11 @@ def main():
     entry_create.add_argument('--title', required=True, help='Entry title')
     entry_create.add_argument('--content', help='Entry content')
     entry_create.add_argument('--attachments', help='Comma-separated list of attachment paths')
+    entry_create.add_argument(
+        '--attachment',
+        action='append',
+        help='Attachment file path (repeatable; supports paths with commas)',
+    )
     entry_create.add_argument('--tags', help='Comma-separated list of tags')
 
     entry_list = subparsers.add_parser('list-entries', help='List entries')
@@ -1406,6 +1738,11 @@ def main():
     note_create.add_argument('--entry', help='Entry title (with --notebook or --notebook-id)')
     note_create.add_argument('--content', required=True, help='Note content')
     note_create.add_argument('--attachments', help='Comma-separated list of attachment paths')
+    note_create.add_argument(
+        '--attachment',
+        action='append',
+        help='Attachment file path (repeatable; supports paths with commas)',
+    )
     note_create.add_argument('--tags', help='Comma-separated list of tags')
 
     note_list = subparsers.add_parser('list-notes', help='List notes for an entry')
@@ -1413,6 +1750,43 @@ def main():
     note_list.add_argument('--notebook', help='Notebook name (with --entry)')
     note_list.add_argument('--notebook-id', type=int, help='Notebook ID (with --entry)')
     note_list.add_argument('--entry', help='Entry title (with --notebook or --notebook-id)')
+
+    # Attachment retrieval
+    att_list = subparsers.add_parser(
+        'list-attachments',
+        help='List attachments for an entry or note',
+    )
+    att_list.add_argument('--entry-id', type=int, help='Entry ID')
+    att_list.add_argument('--notebook', help='Notebook name (with --entry)')
+    att_list.add_argument(
+        '--notebook-id', type=int, help='Notebook ID (with --entry)'
+    )
+    att_list.add_argument(
+        '--entry', help='Entry title (with --notebook or --notebook-id)'
+    )
+    att_list.add_argument('--note-id', type=int, help='Note ID')
+
+    att_export = subparsers.add_parser(
+        'export-attachment',
+        help='Export an attachment by ID to a destination path',
+    )
+    att_export.add_argument(
+        '--id', type=int, required=True, help='Attachment ID'
+    )
+    att_export.add_argument('--output', help='Output file or directory path')
+    att_export.add_argument(
+        '--overwrite',
+        action='store_true',
+        help='Overwrite output file if it already exists',
+    )
+
+    att_open = subparsers.add_parser(
+        'open-attachment',
+        help='Open an attachment by ID with the default application',
+    )
+    att_open.add_argument(
+        '--id', type=int, required=True, help='Attachment ID'
+    )
 
     # Search
     search_parser = subparsers.add_parser('search', help='Search entries and notes')
@@ -1514,6 +1888,12 @@ def main():
             result = peb.create_note(args)
         elif args.command == 'list-notes':
             result = peb.list_notes(args)
+        elif args.command == 'list-attachments':
+            result = peb.list_attachments(args)
+        elif args.command == 'export-attachment':
+            result = peb.export_attachment(args)
+        elif args.command == 'open-attachment':
+            result = peb.open_attachment(args)
         elif args.command == 'search':
             result = peb.search(args)
         elif args.command == 'export':

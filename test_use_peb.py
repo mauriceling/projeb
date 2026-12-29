@@ -1140,7 +1140,7 @@ dir = {str(self.dirs['exports'].absolute())}
 
             # 1. --api version & help emit valid JSON and exit 0
             ver = assert_api_json(run_peb('--api', 'version'), 0)
-            self.assertEqual(ver['data']['version'], '0.3.0')
+            self.assertEqual(ver['data']['version'], '0.4.0')
             hlp = assert_api_json(run_peb('--api', 'help'), 0)
             self.assertIn('usage', hlp['data'])
 
@@ -1237,6 +1237,170 @@ dir = {str(self.dirs['exports'].absolute())}
             self.assertEqual(cli_trailing_api.returncode, 2)
             self.assertEqual(cli_trailing_api.stdout, '')
             self.assertIn('unrecognized arguments', cli_trailing_api.stderr)
+
+    def test_step10_attachment_cli_and_hygiene(self):
+        """Step 10 CLI/API attachment retrieval, comma paths, and hygiene."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ini_path = root / 'step10.ini'
+            ini_path.write_text(
+                '[database]\nfile = s10.db\n\n'
+                '[attachments]\ndir = att\n\n'
+                '[backup]\ndir = bak\n\n'
+                '[export]\ndir = exp\n',
+                encoding='utf-8',
+            )
+            env = os.environ.copy()
+            env['PROJEB_CONFIG'] = str(ini_path)
+
+            def run_peb(*cli_args):
+                return subprocess.run(
+                    ['python', 'peb.py', *cli_args],
+                    cwd=str(Path(__file__).resolve().parent),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    timeout=15,
+                )
+
+            src_file = root / 'data,run1.txt'
+            src_file.write_bytes(b'step10-cli-payload')
+            src_file2 = root / 'second,file.txt'
+            src_file2.write_bytes(b'second-payload')
+
+            self.assertEqual(run_peb('init').returncode, 0)
+            self.assertEqual(
+                run_peb('create-notebook', '--name', '   ').returncode, 1
+            )
+            nb = json.loads(
+                run_peb('--api', 'create-notebook', '--name', 'S10NB').stdout
+            )
+            nb_id = nb['data']['id']
+            # Trimmed duplicate notebook name fails with exit 1
+            self.assertEqual(
+                run_peb('create-notebook', '--name', '  S10NB  ').returncode,
+                1,
+            )
+            self.assertEqual(
+                run_peb(
+                    'create-entry', '--notebook-id', str(nb_id),
+                    '--title', '   ', '--content', 'c'
+                ).returncode,
+                1,
+            )
+
+            ent = json.loads(
+                run_peb(
+                    '--api', 'create-entry',
+                    '--notebook', 'S10NB',
+                    '--title', 'Run 50%',
+                    '--content', 'foo_bar yield',
+                    '--attachment', str(src_file),
+                    '--attachment', str(src_file2),
+                ).stdout
+            )
+            entry_id = ent['data']['id']
+            # Trimmed duplicate entry title fails with exit 1
+            self.assertEqual(
+                run_peb(
+                    'create-entry', '--notebook', 'S10NB',
+                    '--title', '  Run 50%  ', '--content', 'dup'
+                ).returncode,
+                1,
+            )
+
+            note = json.loads(
+                run_peb(
+                    '--api', 'create-note',
+                    '--entry-id', str(entry_id),
+                    '--content', 'note with comma file',
+                    '--attachment', str(src_file),
+                ).stdout
+            )
+            note_id = note['data']['id']
+
+            listed_e = json.loads(
+                run_peb('--api', 'list-entries', '--notebook', 'S10NB').stdout
+            )
+            self.assertEqual(listed_e['data'][0]['Attachments'], 2)
+
+            listed_n = json.loads(
+                run_peb(
+                    '--api', 'list-notes', '--entry-id', str(entry_id)
+                ).stdout
+            )
+            self.assertEqual(listed_n['data'][0]['Attachments'], 1)
+
+            atts = json.loads(
+                run_peb(
+                    '--api', 'list-attachments',
+                    '--notebook', 'S10NB', '--entry', 'Run 50%'
+                ).stdout
+            )
+            self.assertEqual(len(atts['data']), 2)
+            by_orig = {row['OriginalName']: row for row in atts['data']}
+            att_id = by_orig['data,run1.txt']['ID']
+            self.assertNotIn('Size', by_orig['data,run1.txt'])
+            self.assertNotIn('Exists', by_orig['data,run1.txt'])
+
+            note_atts = json.loads(
+                run_peb(
+                    '--api', 'list-attachments', '--note-id', str(note_id)
+                ).stdout
+            )
+            self.assertEqual(len(note_atts['data']), 1)
+
+            out_file = root / 'exported.txt'
+            exp_api = run_peb(
+                '--api', 'export-attachment', '--id', str(att_id),
+                '--output', str(out_file)
+            )
+            self.assertEqual(exp_api.returncode, 0)
+            exp_payload = json.loads(exp_api.stdout)
+            self.assertEqual(
+                set(exp_payload['data'].keys()),
+                {'id', 'original_name', 'stored_name', 'output_path', 'size'},
+            )
+            self.assertEqual(exp_payload['data']['size'], 18)
+            self.assertEqual(out_file.read_bytes(), b'step10-cli-payload')
+
+            self.assertEqual(
+                run_peb(
+                    'export-attachment', '--id', str(att_id),
+                    '--output', str(out_file)
+                ).returncode,
+                1,
+            )
+            self.assertEqual(
+                run_peb(
+                    'export-attachment', '--id', str(att_id),
+                    '--output', str(out_file), '--overwrite'
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                run_peb(
+                    'export-attachment', '--id', str(att_id),
+                    '--output', str(root / 's10.db'), '--overwrite'
+                ).returncode,
+                1,
+            )
+
+            # open-attachment fails cleanly on missing ID
+            bad_open = run_peb('--api', 'open-attachment', '--id', '99999')
+            self.assertEqual(bad_open.returncode, 1)
+            self.assertIsNone(json.loads(bad_open.stdout)['data'])
+
+            # LIKE wildcard escaping in CLI search
+            s_pct = json.loads(
+                run_peb('--api', 'search', '--query', '50%').stdout
+            )
+            self.assertEqual(len(s_pct['data']), 1)
+            s_none = json.loads(
+                run_peb('--api', 'search', '--query', '50_').stdout
+            )
+            self.assertEqual(s_none['data'], [])
 
 if __name__ == '__main__':
     unittest.main()

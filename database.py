@@ -39,6 +39,14 @@ def _is_nonempty_str(value):
     """Return True if value is a non-blank string."""
     return isinstance(value, str) and value.strip() != ''
 
+def _escape_like(text):
+    """Escape LIKE wildcards (%, _, and \\) for ESCAPE '\\' queries."""
+    return (
+        text.replace('\\', '\\\\')
+        .replace('%', '\\%')
+        .replace('_', '\\_')
+    )
+
 def _validate_import_payload(data):
     """Validate and normalize an import JSON payload before DB writes."""
     if not isinstance(data, dict):
@@ -79,7 +87,7 @@ def _validate_import_payload(data):
                 "(expected 'active' or 'archived')"
             )
         nb_ids.add(old_id)
-        notebooks.append((old_id, name, desc, created_at, status))
+        notebooks.append((old_id, name.strip(), desc, created_at, status))
 
     entry_ids = set()
     entries = []
@@ -105,7 +113,9 @@ def _validate_import_payload(data):
         if not _is_nonempty_str(created_at):
             raise ValueError(f"Invalid 'created_at' at 'entries[{i}]'")
         entry_ids.add(old_id)
-        entries.append((old_id, old_nb_id, title, content, created_at))
+        entries.append(
+            (old_id, old_nb_id, title.strip(), content, created_at)
+        )
 
     note_ids = set()
     notes = []
@@ -343,6 +353,21 @@ class Database:
             PRIMARY KEY (note_id, tag_id)
         );"""
 
+        index_statements = (
+            "CREATE INDEX IF NOT EXISTS idx_entries_notebook_id "
+            "ON entries(notebook_id)",
+            "CREATE INDEX IF NOT EXISTS idx_notes_entry_id "
+            "ON notes(entry_id)",
+            "CREATE INDEX IF NOT EXISTS idx_attachments_entry_id "
+            "ON attachments(entry_id)",
+            "CREATE INDEX IF NOT EXISTS idx_attachments_note_id "
+            "ON attachments(note_id)",
+            "CREATE INDEX IF NOT EXISTS idx_entry_tags_tag_id "
+            "ON entry_tags(tag_id)",
+            "CREATE INDEX IF NOT EXISTS idx_note_tags_tag_id "
+            "ON note_tags(tag_id)",
+        )
+
         conn = self.connect()
         if conn is not None:
             try:
@@ -354,6 +379,8 @@ class Database:
                 c.execute(sql_create_attachments)
                 c.execute(sql_create_entry_tags)
                 c.execute(sql_create_note_tags)
+                for idx_sql in index_statements:
+                    c.execute(idx_sql)
                 conn.commit()
                 return True
             except sqlite3.Error as e:
@@ -367,6 +394,12 @@ class Database:
 
     def create_notebook(self, name, description=""):
         """Create a new notebook."""
+        if not _is_nonempty_str(name):
+            sys.stderr.write(
+                "Error creating notebook: Notebook name cannot be empty\n"
+            )
+            return None
+        normalized_name = name.strip()
         sql = """INSERT INTO notebooks(name, description, created_at)
                  VALUES(?, ?, ?)"""
         conn = self.connect()
@@ -374,7 +407,17 @@ class Database:
             return None
         try:
             cur = conn.cursor()
-            cur.execute(sql, (name, description, _now()))
+            cur.execute(
+                "SELECT id FROM notebooks WHERE name = ? OR TRIM(name) = ?",
+                (normalized_name, normalized_name),
+            )
+            if cur.fetchone() is not None:
+                sys.stderr.write(
+                    f"Error creating notebook: Notebook '{normalized_name}' "
+                    "already exists\n"
+                )
+                return None
+            cur.execute(sql, (normalized_name, description, _now()))
             notebook_id = cur.lastrowid
             conn.commit()
             return notebook_id
@@ -444,6 +487,12 @@ class Database:
 
     def create_entry(self, notebook_id, title, content="", attachments=None):
         """Create a new entry in an active notebook."""
+        if not _is_nonempty_str(title):
+            sys.stderr.write(
+                "Error creating entry: Entry title cannot be empty\n"
+            )
+            return None
+        normalized_title = title.strip()
         sql = """INSERT INTO entries(notebook_id, title, content, created_at)
                  VALUES(?, ?, ?, ?)"""
         conn = self.connect()
@@ -470,7 +519,9 @@ class Database:
                 )
                 return None
 
-            cur.execute(sql, (notebook_id, title, content, _now()))
+            cur.execute(
+                sql, (notebook_id, normalized_title, content, _now())
+            )
             entry_id = cur.lastrowid
 
             if attachments:
@@ -716,34 +767,6 @@ class Database:
             sys.stderr.write(f"Error getting note tags: {e}\n")
             return []
 
-    def search_by_tag(self, tag_id):
-        """Search entries and notes by tag."""
-        sql_entries = """SELECT DISTINCT e.* 
-                        FROM entries e
-                        JOIN entry_tags et ON e.id = et.entry_id
-                        WHERE et.tag_id = ?"""
-        sql_notes = """SELECT DISTINCT n.* 
-                      FROM notes n
-                      JOIN note_tags nt ON n.id = nt.note_id
-                      WHERE nt.tag_id = ?"""
-        conn = self.connect()
-        if conn is None:
-            return {'entries': [], 'notes': []}
-        try:
-            cur = conn.cursor()
-            # Get tagged entries
-            cur.execute(sql_entries, (tag_id,))
-            entries = cur.fetchall()
-            
-            # Get tagged notes
-            cur.execute(sql_notes, (tag_id,))
-            notes = cur.fetchall()
-            
-            return {'entries': entries, 'notes': notes}
-        except sqlite3.Error as e:
-            sys.stderr.write(f"Error searching by tag: {e}\n")
-            return {'entries': [], 'notes': []}
-
     def get_entries(self, notebook_id=None, tag_id=None):
         """Get entries with optional filters.
 
@@ -797,7 +820,9 @@ class Database:
 
         Raises sqlite3.Error on connection or query failure.
         """
-        pattern = f"%{query}%"
+        if not isinstance(query, str):
+            raise ValueError("Search query must be a string")
+        pattern = f"%{_escape_like(query)}%"
         if tag_id is not None:
             sql = """SELECT id, notebook_id, title, content, created_at,
                             item_type, entry_id
@@ -811,7 +836,10 @@ class Database:
                                 e.id AS entry_id
                          FROM entries e
                          JOIN entry_tags et ON e.id = et.entry_id
-                         WHERE (e.title LIKE ? OR e.content LIKE ?)
+                         WHERE (
+                             e.title LIKE ? ESCAPE '\\'
+                             OR e.content LIKE ? ESCAPE '\\'
+                         )
                          AND et.tag_id = ?
                          UNION ALL
                          SELECT DISTINCT n.id AS id,
@@ -824,7 +852,7 @@ class Database:
                          FROM notes n
                          JOIN entries e ON n.entry_id = e.id
                          JOIN note_tags nt ON n.id = nt.note_id
-                         WHERE n.content LIKE ?
+                         WHERE n.content LIKE ? ESCAPE '\\'
                          AND nt.tag_id = ?
                      )
                      ORDER BY created_at DESC, item_type ASC, id DESC"""
@@ -841,7 +869,8 @@ class Database:
                                 'entry' AS item_type,
                                 e.id AS entry_id
                          FROM entries e
-                         WHERE e.title LIKE ? OR e.content LIKE ?
+                         WHERE e.title LIKE ? ESCAPE '\\'
+                         OR e.content LIKE ? ESCAPE '\\'
                          UNION ALL
                          SELECT n.id AS id,
                                 e.notebook_id AS notebook_id,
@@ -852,7 +881,7 @@ class Database:
                                 n.entry_id AS entry_id
                          FROM notes n
                          JOIN entries e ON n.entry_id = e.id
-                         WHERE n.content LIKE ?
+                         WHERE n.content LIKE ? ESCAPE '\\'
                      )
                      ORDER BY created_at DESC, item_type ASC, id DESC"""
             params = (pattern, pattern, pattern)
@@ -1054,89 +1083,93 @@ class Database:
             return False
 
     def get_notebook_by_name(self, name):
-        """Get notebook by name."""
+        """Get notebook by name (exact match preferred over trimmed).
+
+        Raises sqlite3.Error on connection or query failure.
+        """
+        if not _is_nonempty_str(name):
+            return None
+        normalized = name.strip()
         sql = """SELECT * FROM notebooks
-                 WHERE name = ?"""
+                 WHERE name = ? OR TRIM(name) = ?
+                 ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, id ASC"""
         conn = self.connect()
         if conn is None:
-            return None
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (name,))
-            return cur.fetchone()
-        except sqlite3.Error as e:
-            sys.stderr.write(f"Error getting notebook: {e}\n")
-            return None
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql, (normalized, normalized, normalized))
+        return cur.fetchone()
 
     def get_notebook_by_id(self, notebook_id):
-        """Get notebook by ID."""
+        """Get notebook by ID.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         if notebook_id is None:
             return None
-        sql = """SELECT * FROM notebooks
-                 WHERE id = ?"""
         conn = self.connect()
         if conn is None:
-            return None
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (notebook_id,))
-            return cur.fetchone()
-        except sqlite3.Error as e:
-            sys.stderr.write(f"Error getting notebook: {e}\n")
-            return None
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM notebooks WHERE id = ?", (notebook_id,))
+        return cur.fetchone()
 
     def get_note_by_id(self, note_id):
-        """Get note by ID."""
+        """Get note by ID.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         if note_id is None:
             return None
-        sql = """SELECT * FROM notes
-                 WHERE id = ?"""
         conn = self.connect()
         if conn is None:
-            return None
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (note_id,))
-            return cur.fetchone()
-        except sqlite3.Error as e:
-            sys.stderr.write(f"Error getting note: {e}\n")
-            return None
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM notes WHERE id = ?", (note_id,))
+        return cur.fetchone()
 
     def get_entry_by_title(self, notebook_id, title):
-        """Get entry by title within a notebook."""
+        """Get entry by title within a notebook.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
+        if notebook_id is None or not _is_nonempty_str(title):
+            return None
+        normalized = title.strip()
         sql = """SELECT * FROM entries
-                 WHERE notebook_id = ? AND title = ?"""
+                 WHERE notebook_id = ?
+                 AND (title = ? OR TRIM(title) = ?)
+                 ORDER BY CASE WHEN title = ? THEN 0 ELSE 1 END, id ASC"""
         conn = self.connect()
         if conn is None:
-            return None
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (notebook_id, title))
-            return cur.fetchone()
-        except sqlite3.Error as e:
-            sys.stderr.write(f"Error getting entry: {e}\n")
-            return None
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(
+            sql, (notebook_id, normalized, normalized, normalized)
+        )
+        return cur.fetchone()
 
     def get_entry_by_id(self, entry_id):
-        """Get entry by ID."""
-        sql = """SELECT * FROM entries
-                 WHERE id = ?"""
+        """Get entry by ID.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
+        if entry_id is None:
+            return None
         conn = self.connect()
         if conn is None:
-            return None
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (entry_id,))
-            return cur.fetchone()
-        except sqlite3.Error as e:
-            sys.stderr.write(f"Error getting entry: {e}\n")
-            return None
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM entries WHERE id = ?", (entry_id,))
+        return cur.fetchone()
 
     def get_attachments(self, entry_id=None, note_id=None):
         """Get attachments for an entry or note.
 
-        Raises sqlite3.Error on connection or query failure.
+        Raises ValueError if target is missing/ambiguous, or sqlite3.Error.
         """
+        if (entry_id is None) == (note_id is None):
+            raise ValueError("Specify exactly one of entry_id or note_id")
         if entry_id is not None:
             sql = """SELECT * FROM attachments
                      WHERE entry_id = ?
@@ -1154,6 +1187,56 @@ class Database:
         cur = conn.cursor()
         cur.execute(sql, params)
         return cur.fetchall()
+
+    def get_attachment_by_id(self, attachment_id):
+        """Get a single attachment row by ID, or None if not found.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
+        if not _is_int(attachment_id):
+            return None
+        conn = self.connect()
+        if conn is None:
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT * FROM attachments WHERE id = ?",
+            (attachment_id,),
+        )
+        return cur.fetchone()
+
+    def get_attachment_counts(self, entry_ids=None, note_ids=None):
+        """Return {owner_id: count} for the given entry_ids or note_ids.
+
+        Raises ValueError if target is missing/ambiguous, or sqlite3.Error.
+        """
+        if (entry_ids is None) == (note_ids is None):
+            raise ValueError("Specify exactly one of entry_ids or note_ids")
+        if entry_ids is not None:
+            col = 'entry_id'
+            ids = list(dict.fromkeys(entry_ids))
+        else:
+            col = 'note_id'
+            ids = list(dict.fromkeys(note_ids))
+        if not ids:
+            return {}
+        conn = self.connect()
+        if conn is None:
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        counts = {}
+        chunk_size = 500
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start:start + chunk_size]
+            placeholders = ', '.join('?' for _ in chunk)
+            sql = (
+                f"SELECT {col}, COUNT(*) FROM attachments "
+                f"WHERE {col} IN ({placeholders}) GROUP BY {col}"
+            )
+            cur.execute(sql, tuple(chunk))
+            for owner_id, count in cur.fetchall():
+                counts[owner_id] = count
+        return counts
 
     def get_tag_by_name(self, name):
         """Get tag by name."""
@@ -1255,7 +1338,10 @@ class Database:
                 normalized['notebooks']
             ):
                 cur.execute(
-                    "SELECT id FROM notebooks WHERE name = ?", (name,)
+                    "SELECT id FROM notebooks "
+                    "WHERE name = ? OR TRIM(name) = ? "
+                    "ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, id ASC",
+                    (name, name, name),
                 )
                 existing = cur.fetchone()
                 if existing:
@@ -1276,8 +1362,8 @@ class Database:
                 new_nb_id = notebook_map[old_nb_id]
                 cur.execute(
                     "SELECT id FROM entries WHERE notebook_id = ? "
-                    "AND title = ?",
-                    (new_nb_id, title)
+                    "AND (title = ? OR TRIM(title) = ?)",
+                    (new_nb_id, title, title),
                 )
                 if cur.fetchone() is None:
                     cur.execute(

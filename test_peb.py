@@ -16,7 +16,7 @@ from peb import ProjEB
 TS_FORMATS = ('%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d %H:%M:%S')
 
 def _parse_ts(ts):
-    """Parse a stored timestamp (Python 3.6 safe); microseconds may be absent."""
+    """Parse a stored timestamp; microseconds may be absent."""
     for fmt in TS_FORMATS:
         try:
             return datetime.strptime(ts, fmt)
@@ -27,16 +27,17 @@ def _parse_ts(ts):
 class Args:
     """Mock class for command line arguments"""
     def __init__(self, **kwargs):
-        # Set default values
         self.attachments = None
+        self.attachment = None
+        self.id = None
         self.tags = None
         self.content = None
         self.description = None
         self.tag = None
         self.query = None
         self.name = None
-        self.notebook = None  # Add this line
-        self.notebook_id = None  # Keep for backward compatibility
+        self.notebook = None
+        self.notebook_id = None
         self.entry_id = None
         self.entry = None
         self.note_id = None
@@ -47,7 +48,6 @@ class Args:
         self.status = None
         self.output = None
         self.overwrite = False
-        # Override with provided values
         for key, value in kwargs.items():
             setattr(self, key, value)
 
@@ -63,8 +63,7 @@ class TestProjEB(unittest.TestCase):
 
     def setUp(self):
         """Set up test fixtures before each test method"""
-        # Create test directories with absolute paths
-        self.test_dir = self.base_dir  # Add this line to fix missing attribute
+        self.test_dir = self.base_dir
         self.db_file = self.base_dir / "test.db"
         
         # Clear existing database
@@ -1781,12 +1780,6 @@ dir = {str(self.dirs['exports'])}
             # Restore original export directory
             self.peb.config['export']['dir'] = old_export_dir
 
-    def verify_readonly(self, path):
-        """Verify a path is actually read-only"""
-        test_file = path / 'test.txt'
-        with self.assertRaises((PermissionError, OSError)):
-            test_file.write_text('test')
-
     def test_database_operations_errors(self):
         """Test database operations error handling"""
         # Test invalid SQL
@@ -1880,22 +1873,6 @@ dir = {str(self.dirs['exports'])}
         ))
         self.assertIsNone(invalid_entry.get('data'))
 
-    def any_test_creating_entry(self):
-        # Create notebook
-        notebook_name = f"Test_Notebook_{os.urandom(4).hex()}"
-        notebook = self.peb.create_notebook(Args(
-            name=notebook_name,
-            description='Test Description'
-        ))
-        
-        # Create entry using notebook name
-        entry = self.peb.create_entry(Args(
-            notebook=notebook_name,  # Use name instead of ID
-            title='Test Entry',
-            content='Test Content'
-            # ... other args as needed
-        ))
-
     def test_iso_timestamp_format(self):
         """Test that timestamps are stored as ISO-8601 strings."""
         notebook = self.peb.create_notebook(Args(
@@ -1942,12 +1919,6 @@ dir = {str(self.dirs['exports'])}
         for ts in timestamps:
             self.assertIsInstance(ts, str)
             self.assertIsInstance(_parse_ts(ts), datetime)
-
-    def test_teardown_handles_none_peb(self):
-        """Test that tearDown safely handles self.peb being None."""
-        self.peb.db.close()
-        self.peb = None
-        self.assertIsNone(self.peb)
 
     def test_entry_attachment_physical_copy(self):
         """Entry attachments are copied into storage with UUID names and intact bytes."""
@@ -2985,9 +2956,11 @@ dir = {str(self.dirs['exports'])}
             shutil.rmtree(work_dir, ignore_errors=True)
 
     def test_step8_version_and_config_relative_paths(self):
-        """Verify 0.3.0 version and config-relative paths across CWDs."""
+        """Verify SemVer version format and config-relative paths."""
         ver = self.peb.version(Args())
-        self.assertEqual(ver['data']['version'], '0.3.0')
+        parts = ver['data']['version'].split('.')
+        self.assertEqual(len(parts), 3)
+        self.assertTrue(all(p.isdigit() for p in parts))
 
         orig_cwd = os.getcwd()
         orig_cfg = os.environ.get('PROJEB_CONFIG')
@@ -3592,6 +3565,499 @@ dir = {str(self.dirs['exports'])}
         self.assertEqual(out_buf.getvalue(), '')
         self.assertIn('Error creating notebook', err_buf.getvalue())
         self.assertIn('Error merging tags', err_buf.getvalue())
+
+    def test_step10_fk_indexes_and_dead_code_removed(self):
+        """FK secondary indexes exist, 0.4.0 bumped, dead code removed."""
+        self.assertEqual(self.peb.version(Args())['data']['version'], '0.4.0')
+        self.assertFalse(hasattr(Database, 'search_by_tag'))
+        cur = self.peb.db.conn.cursor()
+        cur.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        )
+        names = {row[0] for row in cur.fetchall()}
+        expected = {
+            'idx_entries_notebook_id',
+            'idx_notes_entry_id',
+            'idx_attachments_entry_id',
+            'idx_attachments_note_id',
+            'idx_entry_tags_tag_id',
+            'idx_note_tags_tag_id',
+        }
+        self.assertTrue(expected.issubset(names))
+
+        # Idempotent on an existing database missing the indexes
+        for idx_name in expected:
+            cur.execute(f"DROP INDEX {idx_name}")
+        self.peb.db.conn.commit()
+        self.assertTrue(self.peb.db.create_database())
+        cur.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        )
+        recreated = {row[0] for row in cur.fetchall()}
+        self.assertTrue(expected.issubset(recreated))
+
+    def test_step10_blank_name_title_parity_and_trimming(self):
+        """Blank notebook names and entry titles are rejected and trimmed."""
+        for bad_name in ('', '   ', '\t\n', None):
+            res = self.peb.create_notebook(
+                Args(name=bad_name, description='d')
+            )
+            self.assertIsNone(res['data'])
+            self.assertIn('cannot be empty', res['message'])
+            self.assertIsNone(self.peb.db.create_notebook(bad_name, 'd'))
+
+        nb_res = self.peb.create_notebook(
+            Args(name='  TrimNB  ', description='d')
+        )
+        self.assertIsNotNone(nb_res['data'])
+        nb_id = nb_res['data']['id']
+        self.assertEqual(self.peb.db.get_notebook_by_id(nb_id)[1], 'TrimNB')
+        self.assertIsNone(self.peb.db.create_notebook('TrimNB', 'dup'))
+
+        for bad_title in ('', '   ', '\n', None):
+            res = self.peb.create_entry(
+                Args(notebook_id=nb_id, title=bad_title, content='c')
+            )
+            self.assertIsNone(res['data'])
+            self.assertIn('cannot be empty', res['message'])
+            self.assertIsNone(self.peb.db.create_entry(nb_id, bad_title, 'c'))
+
+        e_res = self.peb.create_entry(
+            Args(notebook_id=nb_id, title='  TrimTitle  ', content='c')
+        )
+        self.assertIsNotNone(e_res['data'])
+        self.assertEqual(
+            self.peb.db.get_entry_by_id(e_res['data']['id'])[2],
+            'TrimTitle',
+        )
+
+        # Export->import whitespace normalization and deduplication parity
+        summary = self.peb.db.import_records({
+            'notebooks': [
+                [1, '  TrimNB  ', 'dup_nb', '2026-01-01 00:00:00', 'active'],
+                [2, '  ImpTrimNB  ', 'new_nb', '2026-01-01 00:00:00', 'active']
+            ],
+            'entries': [
+                [1, 1, '  TrimTitle  ', 'dup_e', '2026-01-01 00:01:00'],
+                [2, 2, '  ImpEntry  ', 'new_e', '2026-01-01 00:02:00'],
+            ],
+        })
+        self.assertEqual(summary['skipped_entries'], 1)
+        imp_nb = self.peb.db.get_notebook_by_name('ImpTrimNB')
+        self.assertIsNotNone(imp_nb)
+        self.assertEqual(imp_nb[1], 'ImpTrimNB')
+        imp_e = self.peb.db.get_entry_by_title(imp_nb[0], 'ImpEntry')
+        self.assertIsNotNone(imp_e)
+        self.assertEqual(imp_e[2], 'ImpEntry')
+
+    def test_step10_like_wildcard_escaping(self):
+        """Literal %, _, and \\ in search queries do not act as wildcards."""
+        nb = self.peb.create_notebook(Args(name='WildNB', description='d'))
+        nb_id = nb['data']['id']
+        self.peb.create_entry(Args(
+            notebook_id=nb_id,
+            title='Alpha_1 50%',
+            content='50% yield',
+            tags='wtag',
+        ))
+        self.peb.create_entry(Args(
+            notebook_id=nb_id,
+            title='Alphax1 500',
+            content='500 yield',
+            tags='wtag',
+        ))
+        self.peb.create_entry(Args(
+            notebook_id=nb_id,
+            title='Gamma',
+            content='foo_bar item',
+            tags='wtag',
+        ))
+        self.peb.create_entry(Args(
+            notebook_id=nb_id,
+            title='Delta',
+            content='fooxbar item',
+            tags='wtag',
+        ))
+        e_bs = self.peb.create_entry(
+            Args(notebook_id=nb_id, title='Epsilon', content='plain')
+        )
+        self.peb.create_note(Args(
+            entry_id=e_bs['data']['id'],
+            content='path a\\b here',
+            tags='wtag',
+        ))
+
+        pct = self.peb.search(Args(query='50%'))
+        self.assertEqual([r['Title'] for r in pct['data']], ['Alpha_1 50%'])
+        pct_tag = self.peb.search(Args(query='Alpha_1', tag='wtag'))
+        self.assertEqual(
+            [r['Title'] for r in pct_tag['data']], ['Alpha_1 50%']
+        )
+
+        und = self.peb.search(Args(query='foo_bar', tag='wtag'))
+        self.assertEqual([r['Title'] for r in und['data']], ['Gamma'])
+
+        bsl = self.peb.search(Args(query='a\\b', tag='wtag'))
+        self.assertEqual(len(bsl['data']), 1)
+        self.assertEqual(bsl['data'][0]['Type'], 'note')
+
+        with self.assertRaises(ValueError):
+            self.peb.db.search(None)
+
+    def test_step10_repeatable_attachment_and_counts(self):
+        """Repeatable --attachment supports commas and counts surface."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            comma_file = tmp_path / 'sample,v1.txt'
+            comma_file.write_bytes(b'comma-bytes')
+            csv_file = tmp_path / 'other.txt'
+            csv_file.write_bytes(b'csv-bytes')
+            note_file = tmp_path / 'note,log.txt'
+            note_file.write_bytes(b'note-bytes')
+
+            nb = self.peb.create_notebook(Args(name='AttNB', description='d'))
+            nb_id = nb['data']['id']
+
+            bad_att = self.peb.create_entry(Args(
+                notebook_id=nb_id,
+                title='BadAtt',
+                content='c',
+                attachment=['   '],
+            ))
+            self.assertIsNone(bad_att['data'])
+            self.assertIn('cannot be empty', bad_att['message'])
+
+            e1 = self.peb.create_entry(Args(
+                notebook_id=nb_id,
+                title='E_WithAtts',
+                content='c',
+                attachments=str(csv_file),
+                attachment=[str(comma_file)],
+            ))
+            self.assertIsNotNone(e1['data'])
+            e1_id = e1['data']['id']
+            e2 = self.peb.create_entry(Args(
+                notebook_id=nb_id, title='E_NoAtt', content='c'
+            ))
+            e2_id = e2['data']['id']
+
+            n1 = self.peb.create_note(Args(
+                entry_id=e1_id,
+                content='with note att',
+                attachment=[str(note_file)],
+            ))
+            self.assertIsNotNone(n1['data'])
+            n2 = self.peb.create_note(Args(
+                entry_id=e1_id, content='no note att'
+            ))
+
+            entries = self.peb.list_entries(Args(notebook_id=nb_id))['data']
+            by_eid = {row['ID']: row for row in entries}
+            self.assertEqual(by_eid[e1_id]['Attachments'], 2)
+            self.assertEqual(by_eid[e2_id]['Attachments'], 0)
+
+            notes = self.peb.list_notes(Args(entry_id=e1_id))['data']
+            by_nid = {row['ID']: row for row in notes}
+            self.assertEqual(by_nid[n1['data']['id']]['Attachments'], 1)
+            self.assertEqual(by_nid[n2['data']['id']]['Attachments'], 0)
+
+    def test_step10_list_export_and_open_attachments(self):
+        """list_attachments, export_attachment, and open_attachment work."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            src = tmp_path / 'report,2026.bin'
+            payload = b'\x00\x01ProjEB-Step10\xff'
+            src.write_bytes(payload)
+
+            nb = self.peb.create_notebook(
+                Args(name='RetNB', description='d')
+            )
+            nb_id = nb['data']['id']
+            e = self.peb.create_entry(Args(
+                notebook_id=nb_id,
+                title='RetEntry',
+                content='body',
+                attachment=[str(src)],
+            ))
+            entry_id = e['data']['id']
+            n = self.peb.create_note(Args(
+                entry_id=entry_id,
+                content='note',
+                attachment=[str(src)],
+            ))
+            note_id = n['data']['id']
+
+            # List by entry_id, notebook+entry, and note_id (metadata only)
+            by_eid = self.peb.list_attachments(Args(entry_id=entry_id))
+            self.assertEqual(len(by_eid['data']), 1)
+            att_row = by_eid['data'][0]
+            self.assertEqual(
+                set(att_row.keys()),
+                {
+                    'ID',
+                    'OriginalName',
+                    'StoredName',
+                    'EntryID',
+                    'NoteID',
+                    'Created',
+                },
+            )
+            self.assertEqual(att_row['OriginalName'], 'report,2026.bin')
+
+            by_name = self.peb.list_attachments(
+                Args(notebook='RetNB', entry='RetEntry')
+            )
+            self.assertEqual(len(by_name['data']), 1)
+
+            by_nid = self.peb.list_attachments(Args(note_id=note_id))
+            self.assertEqual(len(by_nid['data']), 1)
+
+            # Ambiguous / missing target errors
+            for bad in (
+                Args(),
+                Args(entry_id=entry_id, note_id=note_id),
+                Args(note_id=99999),
+            ):
+                res = self.peb.list_attachments(bad)
+                self.assertIsNone(res['data'])
+                self.assertIn('Failed to list attachments', res['message'])
+
+            # DAL target & ID guards + >1000-ID chunking in counts
+            with self.assertRaises(ValueError):
+                self.peb.db.get_attachments()
+            with self.assertRaises(ValueError):
+                self.peb.db.get_attachments(entry_id=1, note_id=1)
+            with self.assertRaises(ValueError):
+                self.peb.db.get_attachment_counts()
+            self.assertIsNone(self.peb.db.get_attachment_by_id(True))
+            self.assertIsNone(self.peb.db.get_attachment_by_id('1'))
+            chunk_ids = [entry_id] + list(range(10000, 11250))
+            chunk_counts = self.peb.db.get_attachment_counts(
+                entry_ids=chunk_ids
+            )
+            self.assertEqual(chunk_counts, {entry_id: 1})
+
+            # Export default destination, overwrite refusal, and --overwrite
+            att_id = att_row['ID']
+            stored = (
+                Path(self.peb.config['attachments']['dir'])
+                / att_row['StoredName']
+            )
+            exp_def = self.peb.export_attachment(Args(id=att_id))
+            self.assertIsNotNone(exp_def['data'])
+            def_path = Path(exp_def['data']['output_path'])
+            self.assertEqual(def_path.read_bytes(), payload)
+            self.assertEqual(stored.read_bytes(), payload)
+
+            exp_refuse = self.peb.export_attachment(Args(id=att_id))
+            self.assertIsNone(exp_refuse['data'])
+            self.assertIn('--overwrite', exp_refuse['message'])
+
+            def_path.write_bytes(b'corrupted')
+            exp_over = self.peb.export_attachment(
+                Args(id=att_id, overwrite=True)
+            )
+            self.assertIsNotNone(exp_over['data'])
+            self.assertEqual(def_path.read_bytes(), payload)
+            self.assertEqual(stored.read_bytes(), payload)
+
+            # Export to custom file path and existing directory target
+            custom_out = tmp_path / 'sub' / 'copied.bin'
+            exp_custom = self.peb.export_attachment(
+                Args(id=att_id, output=str(custom_out))
+            )
+            self.assertIsNotNone(exp_custom['data'])
+            self.assertEqual(custom_out.read_bytes(), payload)
+
+            out_dir = tmp_path / 'dir_target'
+            out_dir.mkdir()
+            exp_dir = self.peb.export_attachment(
+                Args(id=att_id, output=str(out_dir))
+            )
+            self.assertIsNotNone(exp_dir['data'])
+            self.assertEqual(
+                (out_dir / 'report,2026.bin').read_bytes(), payload
+            )
+
+            # Destination safety guards (blank, NUL, drive, dir, DB, att)
+            colliding_dir = out_dir / 'dir_collision'
+            (colliding_dir / 'report,2026.bin').mkdir(parents=True)
+            bad_outputs = [
+                ('   ', 'cannot be empty'),
+                ('bad\x00path.bin', 'NUL byte'),
+                (str(colliding_dir), 'is a directory'),
+                (self.peb.config['database']['file'], 'active database'),
+                (str(stored), 'attachments directory'),
+                (
+                    str(
+                        Path(self.peb.config['attachments']['dir']) / 'x.bin'
+                    ),
+                    'attachments directory',
+                ),
+            ]
+            if os.name == 'nt':
+                bad_outputs.append(('C:rel_out.bin', 'Drive-relative'))
+            for bad_out, expected_msg in bad_outputs:
+                bad_res = self.peb.export_attachment(
+                    Args(id=att_id, output=bad_out, overwrite=True)
+                )
+                self.assertIsNone(bad_res['data'])
+                self.assertIn(expected_msg, bad_res['message'])
+
+            # Invalid ID types (bool, str) rejected
+            for bad_id in (True, '1', None):
+                self.assertIsNone(
+                    self.peb.export_attachment(Args(id=bad_id))['data']
+                )
+                self.assertIsNone(
+                    self.peb.open_attachment(Args(id=bad_id))['data']
+                )
+
+            # open_attachment mocks _launch_file cleanly
+            with mock.patch.object(self.peb, '_launch_file') as launcher:
+                opened = self.peb.open_attachment(Args(id=att_id))
+                self.assertIsNotNone(opened['data'])
+                self.assertEqual(opened['data']['id'], att_id)
+                launcher.assert_called_once()
+
+            with mock.patch.object(
+                self.peb, '_launch_file', side_effect=OSError('no viewer')
+            ):
+                open_err = self.peb.open_attachment(Args(id=att_id))
+                self.assertIsNone(open_err['data'])
+                self.assertIn('no viewer', open_err['message'])
+
+            # Missing ID & missing physical file
+            self.assertIsNone(
+                self.peb.export_attachment(Args(id=99999))['data']
+            )
+            self.assertIsNone(
+                self.peb.open_attachment(Args(id=99999))['data']
+            )
+
+            stored.unlink()
+            listed_missing = self.peb.list_attachments(Args(entry_id=entry_id))
+            self.assertEqual(len(listed_missing['data']), 1)
+            self.assertIsNone(
+                self.peb.export_attachment(Args(id=att_id, overwrite=True))[
+                    'data'
+                ]
+            )
+            self.assertIsNone(
+                self.peb.open_attachment(Args(id=att_id))['data']
+            )
+
+    def test_step10_traversal_launch_and_sqlite_error_guards(self):
+        """Traversal defenses, _launch_file platforms, and DB errors."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            src = tmp_path / 'ok.txt'
+            src.write_bytes(b'safe-bytes')
+            nb = self.peb.create_notebook(Args(name='GuardNB', description=''))
+            e = self.peb.create_entry(Args(
+                notebook_id=nb['data']['id'],
+                title='GuardEntry',
+                content='c',
+                attachment=[str(src)],
+            ))
+            entry_id = e['data']['id']
+            n = self.peb.create_note(
+                Args(entry_id=entry_id, content='guard-note')
+            )
+            note_id = n['data']['id']
+            att = self.peb.list_attachments(Args(entry_id=entry_id))['data'][0]
+            att_id = att['ID']
+            orig_stored = att['StoredName']
+
+            # 1. Tampered original_name falls back safely inside target dir
+            cur = self.peb.db.conn.cursor()
+            for unsafe_orig in ('../escape.txt', '..', '.', 'bad\x00.txt'):
+                cur.execute(
+                    "UPDATE attachments SET original_name = ? WHERE id = ?",
+                    (unsafe_orig, att_id),
+                )
+                self.peb.db.conn.commit()
+                out_sub = tmp_path / f"safe_{abs(hash(unsafe_orig))}"
+                out_sub.mkdir(exist_ok=True)
+                exp = self.peb.export_attachment(
+                    Args(id=att_id, output=str(out_sub), overwrite=True)
+                )
+                self.assertIsNotNone(exp['data'])
+                written = Path(exp['data']['output_path']).resolve()
+                self.assertEqual(written.parent, out_sub.resolve())
+
+            # 2. Tampered stored_name traversal is blocked deterministically
+            bad_stored = ['../outside.txt', str(src.resolve()), 'a\x00b.txt']
+            if os.name == 'nt':
+                bad_stored.append('C:drive_rel.txt')
+            for evil_stored in bad_stored:
+                cur.execute(
+                    "UPDATE attachments SET stored_name = ? WHERE id = ?",
+                    (evil_stored, att_id),
+                )
+                self.peb.db.conn.commit()
+                exp_bad = self.peb.export_attachment(Args(id=att_id))
+                self.assertIsNone(exp_bad['data'])
+                self.assertIn('Unsafe stored attachment', exp_bad['message'])
+                open_bad = self.peb.open_attachment(Args(id=att_id))
+                self.assertIsNone(open_bad['data'])
+                self.assertIn('Unsafe stored attachment', open_bad['message'])
+
+            cur.execute(
+                "UPDATE attachments SET stored_name = ? WHERE id = ?",
+                (orig_stored, att_id),
+            )
+            self.peb.db.conn.commit()
+
+            # 3. _launch_file platform dispatch & non-zero opener failure
+            with mock.patch('peb.sys.platform', 'win32'), mock.patch(
+                'peb.os.startfile', create=True
+            ) as mock_sf:
+                self.peb._launch_file(src)
+                mock_sf.assert_called_once_with(str(src))
+
+            ok_res = mock.Mock(returncode=0, stderr=b'')
+            with mock.patch('peb.sys.platform', 'darwin'), mock.patch(
+                'peb.subprocess.run', return_value=ok_res
+            ) as mock_run:
+                self.peb._launch_file(src)
+                self.assertEqual(mock_run.call_args[0][0], ['open', str(src)])
+
+            fail_res = mock.Mock(returncode=3, stderr=b'no display')
+            with mock.patch('peb.sys.platform', 'linux'), mock.patch(
+                'peb.subprocess.run', return_value=fail_res
+            ):
+                with self.assertRaises(OSError) as ctx:
+                    self.peb._launch_file(src)
+                self.assertIn('no display', str(ctx.exception))
+
+            # 4. sqlite3.Error propagation across getters and Step 10 methods
+            with mock.patch.object(self.peb.db, 'connect', return_value=None):
+                for call in (
+                    lambda: self.peb.db.get_attachment_by_id(att_id),
+                    lambda: self.peb.db.get_attachment_counts(
+                        entry_ids=[entry_id]
+                    ),
+                    lambda: self.peb.db.get_notebook_by_name('GuardNB'),
+                    lambda: self.peb.db.get_notebook_by_id(1),
+                    lambda: self.peb.db.get_note_by_id(note_id),
+                    lambda: self.peb.db.get_entry_by_id(entry_id),
+                    lambda: self.peb.db.get_entry_by_title(1, 'GuardEntry'),
+                ):
+                    with self.assertRaises(sqlite3.Error):
+                        call()
+
+                for controller_call in (
+                    lambda: self.peb.list_attachments(Args(entry_id=entry_id)),
+                    lambda: self.peb.list_attachments(Args(note_id=note_id)),
+                    lambda: self.peb.export_attachment(Args(id=att_id)),
+                    lambda: self.peb.open_attachment(Args(id=att_id)),
+                    lambda: self.peb.list_entries(Args()),
+                    lambda: self.peb.list_notes(Args(entry_id=entry_id)),
+                ):
+                    res = controller_call()
+                    self.assertIsNone(res['data'])
+                    self.assertNotIn('not found', res['message'])
 
 def make_readonly(path):
     """Make a directory read-only in a cross-platform way"""

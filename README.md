@@ -35,6 +35,8 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 - Secure attachment handling
 - Automatic UUID-based file renaming on storage
 - Original filename preservation in SQLite metadata
+- Repeatable `--attachment <path>` support (safe for paths containing commas) alongside `--attachments`
+- Attachment retrieval commands: `list-attachments`, `export-attachment`, and `open-attachment`
 - Organized storage structure
 
 ### Search Capabilities
@@ -127,12 +129,12 @@ Entries can be added to `active` notebooks using `--notebook <name>` or `--noteb
 python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 001" --content "Initial setup" --tags "setup,test"
 ```
 
-2. Create an entry with attachments:
+2. Create an entry with attachments (comma-separated `--attachments` or repeatable `--attachment`):
 ```bash
 python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 002" --content "Results analysis" --attachments "data.csv,results.png" --tags "validation,analysis"
 ```
 
-3. List entries (optionally filtered by notebook and/or tag):
+3. List entries (optionally filtered by notebook and/or tag; includes `Attachments` counts):
 ```bash
 python peb.py list-entries --notebook "Lab Work 2025"
 python peb.py list-entries --notebook "Lab Work 2025" --tag "analysis"
@@ -140,17 +142,33 @@ python peb.py list-entries --notebook "Lab Work 2025" --tag "analysis"
 
 ### Note Management
 
-Notes can target an entry via `--notebook` (or `--notebook-id`) + `--entry`, or directly via `--entry-id <int>`, with optional `--attachments` and `--tags`.
+Notes can target an entry via `--notebook` (or `--notebook-id`) + `--entry`, or directly via `--entry-id <int>`, with optional `--attachment` / `--attachments` and `--tags`.
 
 1. Add a note to an entry:
 ```bash
-python peb.py create-note --notebook "Lab Work 2025" --entry "Experiment 001" --content "Updated protocol" --tags "protocol"
+python peb.py create-note --notebook "Lab Work 2025" --entry "Experiment 001" --content "Updated protocol" --attachment "data.csv" --tags "protocol"
 ```
 
-2. List notes for an entry:
+2. List notes for an entry (includes `Attachments` counts):
 ```bash
 python peb.py list-notes --notebook "Lab Work 2025" --entry "Experiment 001"
 ```
+
+### Attachment Retrieval
+
+1. List attachments for an entry (`--entry-id` or `--notebook`/`--notebook-id` + `--entry`) or a note (`--note-id`):
+```bash
+python peb.py list-attachments --notebook "Lab Work 2025" --entry "Experiment 002"
+python peb.py list-attachments --note-id 1
+```
+
+2. Export a stored attachment by ID (to `[export] dir` or `--output`; pass `--overwrite` to replace an existing file):
+```bash
+python peb.py export-attachment --id 1
+python peb.py export-attachment --id 1 --output "exported_results.png" --overwrite
+```
+
+3. Open a stored attachment by ID with the system default application using `python peb.py open-attachment --id 1`.
 
 ### Tag Operations
 
