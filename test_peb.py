@@ -1050,17 +1050,31 @@ dir = {str(self.dirs['exports'].absolute())}
 
     def test_output_handling(self):
         """Test output handling in different modes"""
-        # Test API mode
         peb_api = ProjEB(api_mode=True)
-        result = peb_api._output("Test message", {"key": "value"})
-        self.assertIsInstance(result, dict)
-        self.assertEqual(result["message"], "Test message")
-        self.assertEqual(result["data"], {"key": "value"})
-        
-        # Test CLI mode
         peb_cli = ProjEB(api_mode=False)
-        result = peb_cli._output("Test message", {"key": "value"})
-        self.assertIsNone(result)
+        try:
+            # Test API mode
+            result = peb_api._output("Test message", {"key": "value"})
+            self.assertIsInstance(result, dict)
+            self.assertEqual(result["message"], "Test message")
+            self.assertEqual(result["data"], {"key": "value"})
+            self.assertTrue(peb_api._last_ok)
+
+            # Test CLI mode
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = peb_cli._output("Test message", {"key": "value"})
+            self.assertIsNone(result)
+            self.assertTrue(peb_cli._last_ok)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                fail_res = peb_cli._output("Failed message", None)
+            self.assertIsNone(fail_res)
+            self.assertFalse(peb_cli._last_ok)
+        finally:
+            if peb_api.db is not None:
+                peb_api.db.close()
+            if peb_cli.db is not None:
+                peb_cli.db.close()
 
     def test_notebook_validation(self):
         """Test notebook validation"""
@@ -1448,8 +1462,10 @@ dir = {str(self.dirs['exports'])}
         # Merge by tag names
         res1 = self.peb.merge_tags(Args(tags="t1, t2", new_tag="merged12"))
         self.assertEqual(res1['message'], "Tags merged successfully")
-        self.assertIsNone(res1.get('data'))  # original contract: no payload
         merged12_id = self.peb.db.get_tag_by_name("merged12")[0]
+        self.assertEqual(
+            res1.get('data'), {'id': merged12_id, 'name': 'merged12'}
+        )
         self.assertIsNone(self.peb.db.get_tag_by_name("t1"))
         self.assertIsNone(self.peb.db.get_tag_by_name("t2"))
 
@@ -2969,9 +2985,9 @@ dir = {str(self.dirs['exports'])}
             shutil.rmtree(work_dir, ignore_errors=True)
 
     def test_step8_version_and_config_relative_paths(self):
-        """Verify 0.2.1 version and config-relative paths across CWDs."""
+        """Verify 0.3.0 version and config-relative paths across CWDs."""
         ver = self.peb.version(Args())
-        self.assertEqual(ver['data']['version'], '0.2.1')
+        self.assertEqual(ver['data']['version'], '0.3.0')
 
         orig_cwd = os.getcwd()
         orig_cfg = os.environ.get('PROJEB_CONFIG')
@@ -3457,6 +3473,125 @@ dir = {str(self.dirs['exports'])}
         finally:
             os.chdir(orig_cwd)
             shutil.rmtree(work_dir, ignore_errors=True)
+
+    def test_step9_structured_api_data_payloads(self):
+        """Structured data payloads for export/import/backup/restore/merge."""
+        from peb import _emit_api_json
+
+        with self.assertRaises(TypeError):
+            _emit_api_json("not-a-dict")
+        with self.assertRaises(TypeError):
+            _emit_api_json({'message': 'missing data key'})
+
+        nb = self.peb.create_notebook(Args(name='S9NB', description='d'))
+        nb_id = nb['data']['id']
+        self.peb.create_entry(Args(
+            notebook_id=nb_id,
+            title='S9Entry',
+            content='Body',
+            tags='s9_a,s9_b'
+        ))
+
+        merged = self.peb.merge_tags(Args(tags='s9_a,s9_b', new_tag='s9_m'))
+        self.assertEqual(merged['message'], 'Tags merged successfully')
+        self.assertIsInstance(merged['data'], dict)
+        self.assertEqual(merged['data']['name'], 's9_m')
+        self.assertIsInstance(merged['data']['id'], int)
+
+        out_json = self.base_dir / 's9_export.json'
+        out_zip = self.base_dir / 's9_backup.zip'
+        try:
+            exp = self.peb.export_data(Args(output=str(out_json)))
+            self.assertEqual(exp['data'], {'path': str(out_json)})
+            exp_dup = self.peb.export_data(Args(output=str(out_json)))
+            self.assertIsNone(exp_dup['data'])
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                imp = self.peb.import_data(Args(file=str(out_json)))
+            self.assertEqual(imp['data'], {
+                'path': str(out_json),
+                'skipped_entries': 1,
+                'skipped_notes': 0,
+                'skipped_attachments': 0,
+            })
+            self.assertIsNone(
+                self.peb.import_data(Args(file='no_such_s9.json'))['data']
+            )
+
+            bak = self.peb.backup(Args(output=str(out_zip)))
+            self.assertEqual(bak['data'], {'path': str(out_zip)})
+            bak_dup = self.peb.backup(Args(output=str(out_zip)))
+            self.assertIsNone(bak_dup['data'])
+
+            rst = self.peb.restore(Args(backup_file=str(out_zip)))
+            self.assertEqual(rst['data'], {
+                'backup_file': str(out_zip),
+                'database': str(self.config_path.parent / 'test.db'),
+                'attachments': str(self.dirs['attachments'].absolute()),
+            })
+            self.assertIsNone(
+                self.peb.restore(Args(backup_file='no_such_s9.zip'))['data']
+            )
+        finally:
+            for p in (out_json, out_zip):
+                if p.exists():
+                    p.unlink()
+
+    def test_step9_read_methods_propagate_sqlite_errors(self):
+        """get_notebooks, get_tags, get_notes, get_attachments raise errors."""
+        nb = self.peb.create_notebook(Args(name='ErrNB', description='d'))
+        entry = self.peb.create_entry(Args(
+            notebook_id=nb['data']['id'], title='ErrEntry', content='c'
+        ))
+        entry_id = entry['data']['id']
+
+        with mock.patch.object(self.peb.db, 'connect', return_value=None):
+            with self.assertRaises(sqlite3.Error):
+                self.peb.db.get_notebooks()
+            with self.assertRaises(sqlite3.Error):
+                self.peb.db.get_tags()
+            with self.assertRaises(sqlite3.Error):
+                self.peb.db.get_notes(entry_id)
+            with self.assertRaises(sqlite3.Error):
+                self.peb.db.get_attachments(entry_id=entry_id)
+
+        with mock.patch.object(
+            self.peb.db, 'get_notebooks', side_effect=sqlite3.Error('nb_err')
+        ):
+            res = self.peb.list_notebooks(Args())
+            self.assertIsNone(res['data'])
+            self.assertIn('nb_err', res['message'])
+
+        with mock.patch.object(
+            self.peb.db, 'get_tags', side_effect=sqlite3.Error('tag_err')
+        ):
+            res = self.peb.list_tags(Args())
+            self.assertIsNone(res['data'])
+            self.assertIn('tag_err', res['message'])
+
+        with mock.patch.object(
+            self.peb.db, 'get_notes', side_effect=sqlite3.Error('note_err')
+        ):
+            res = self.peb.list_notes(Args(entry_id=entry_id))
+            self.assertIsNone(res['data'])
+            self.assertIn('note_err', res['message'])
+
+    def test_step9_database_errors_route_only_to_stderr(self):
+        """Database error diagnostics never write to stdout."""
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), \
+                contextlib.redirect_stderr(err_buf):
+            self.peb.db.create_notebook('DupErrNB', 'd1')
+            self.assertIsNone(self.peb.db.create_notebook('DupErrNB', 'd2'))
+            t1 = self.peb.db.create_tag('err_t1')
+            t2 = self.peb.db.create_tag('err_t2')
+            self.assertIsNone(self.peb.db.merge_tags([t1, t2], 'err_t1'))
+
+        self.assertEqual(out_buf.getvalue(), '')
+        self.assertIn('Error creating notebook', err_buf.getvalue())
+        self.assertIn('Error merging tags', err_buf.getvalue())
 
 def make_readonly(path):
     """Make a directory read-only in a cross-platform way"""

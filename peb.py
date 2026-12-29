@@ -12,11 +12,64 @@ import shutil
 import tempfile
 import zipfile
 
-PROJEB_VERSION = "0.2.1"
+PROJEB_VERSION = "0.3.0"
+
+
+def _emit_api_json(payload):
+    """Write a deterministic API response JSON object to stdout."""
+    if (
+        not isinstance(payload, dict)
+        or 'message' not in payload
+        or 'data' not in payload
+    ):
+        raise TypeError(
+            "API payload must be a dict containing 'message' and 'data'"
+        )
+    print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+
+
+class _ProjEBArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that emits JSON and exits 1 on --api errors."""
+
+    _active_api_mode = False
+
+    @staticmethod
+    def _has_top_level_api_flag(raw_args):
+        for tok in raw_args:
+            if tok == '--':
+                return False
+            if tok == '--api':
+                return True
+            if not tok.startswith('-'):
+                return False
+        return False
+
+    def parse_args(self, args=None, namespace=None):
+        raw = sys.argv[1:] if args is None else list(args)
+        prev = _ProjEBArgumentParser._active_api_mode
+        _ProjEBArgumentParser._active_api_mode = (
+            self._has_top_level_api_flag(raw)
+        )
+        try:
+            return super().parse_args(args, namespace)
+        finally:
+            _ProjEBArgumentParser._active_api_mode = prev
+
+    def error(self, message):
+        if _ProjEBArgumentParser._active_api_mode:
+            sys.stderr.write(f"{self.prog}: error: {message}\n")
+            _emit_api_json({
+                'message': f"Invalid arguments: {message}",
+                'data': None,
+            })
+            self.exit(1)
+        super().error(message)
+
 
 class ProjEB:
     def __init__(self, api_mode=False):
         self.api_mode = api_mode
+        self._last_ok = False
         self.db = None
         self.config = self._load_config()
         try:
@@ -112,6 +165,7 @@ class ProjEB:
 
     def _output(self, message, data=None):
         """Handle output based on mode"""
+        self._last_ok = data is not None
         if self.api_mode:
             return {"message": message, "data": data}
         else:
@@ -121,6 +175,7 @@ class ProjEB:
                 else:
                     print(data)
             print(message)
+            return None
 
     def create_notebook(self, args):
         """Create a new notebook"""
@@ -133,7 +188,10 @@ class ProjEB:
 
     def list_notebooks(self, args):
         """List all notebooks"""
-        notebooks = self.db.get_notebooks()
+        try:
+            notebooks = self.db.get_notebooks()
+        except sqlite3.Error as e:
+            return self._output(f"Failed to list notebooks: {e}", None)
         formatted_notebooks = []
         for nb in notebooks:
             formatted_notebooks.append({
@@ -477,19 +535,23 @@ class ProjEB:
 
         if missing:
             return self._output(
-                f"Failed to merge tags: Invalid tag IDs - not found: {', '.join(missing)}"
+                "Failed to merge tags: Invalid tag IDs - not found: "
+                f"{', '.join(missing)}",
+                None
             )
 
         new_name = str(args.new_tag).strip()
         if self.db.get_tag_by_name(new_name):
             return self._output(
-                f"Failed to merge tags: Tag '{new_name}' already exists"
+                f"Failed to merge tags: Tag '{new_name}' already exists",
+                None
             )
 
-        # Keep the original return contract: no 'data' payload on merge
         result = self.db.merge_tags(tag_ids, new_name)
+        data = {'id': result, 'name': new_name} if result else None
         return self._output(
-            "Tags merged successfully" if result else "Failed to merge tags"
+            "Tags merged successfully" if result else "Failed to merge tags",
+            data
         )
 
     def create_note(self, args):
@@ -548,7 +610,10 @@ class ProjEB:
         )
         if err:
             return self._output(f"Failed to list notes: {err}", None)
-        notes = self.db.get_notes(entry[0])
+        try:
+            notes = self.db.get_notes(entry[0])
+        except sqlite3.Error as e:
+            return self._output(f"Failed to list notes: {e}", None)
         formatted_notes = []
         for note in notes:
             formatted_notes.append({
@@ -660,9 +725,12 @@ class ProjEB:
 
             os.replace(str(tmp_path), str(export_path))
             tmp_path = None
-            return self._output(f"Data exported to {export_path}")
+            return self._output(
+                f"Data exported to {export_path}",
+                {'path': str(export_path)}
+            )
         except (sqlite3.Error, PermissionError, OSError, ValueError) as e:
-            return self._output(f"Export failed: {str(e)}")
+            return self._output(f"Export failed: {str(e)}", None)
         finally:
             if tmp_path is not None and tmp_path.exists():
                 try:
@@ -727,9 +795,15 @@ class ProjEB:
                     f"Warning: {missing_att} imported attachment file(s) "
                     f"not found in {att_dir}.\n"
                 )
-            return self._output("Data imported successfully")
+            data = {
+                'path': str(import_path),
+                'skipped_entries': summary['skipped_entries'],
+                'skipped_notes': summary['skipped_notes'],
+                'skipped_attachments': summary['skipped_attachments'],
+            }
+            return self._output("Data imported successfully", data)
         except (ValueError, OSError, sqlite3.Error) as e:
-            return self._output(f"Import failed: {e}")
+            return self._output(f"Import failed: {e}", None)
 
     def _snapshot_database(self, db_path, snapshot_path):
         """Write a consistent SQLite snapshot of db_path to snapshot_path."""
@@ -894,9 +968,12 @@ class ProjEB:
 
             os.replace(str(tmp_zip_path), str(backup_path))
             tmp_zip_path = None
-            return self._output(f"Backup created at {backup_path}")
+            return self._output(
+                f"Backup created at {backup_path}",
+                {'path': str(backup_path)}
+            )
         except (sqlite3.Error, PermissionError, OSError, ValueError) as e:
-            return self._output(f"Backup failed: {str(e)}")
+            return self._output(f"Backup failed: {str(e)}", None)
         finally:
             for tmp_path in (snap_db_path, tmp_zip_path):
                 if tmp_path is not None and tmp_path.exists():
@@ -1007,7 +1084,12 @@ class ProjEB:
                 if not self.db.connect():
                     raise RuntimeError("Database connection failed")
 
-            return self._output("Restore completed successfully")
+            data = {
+                'backup_file': str(backup_path),
+                'database': str(db_path),
+                'attachments': str(attachments_dir),
+            }
+            return self._output("Restore completed successfully", data)
         except (
             zipfile.BadZipFile,
             sqlite3.Error,
@@ -1060,7 +1142,10 @@ class ProjEB:
 
     def list_tags(self, args):
         """List all tags"""
-        tags = self.db.get_tags()
+        try:
+            tags = self.db.get_tags()
+        except sqlite3.Error as e:
+            return self._output(f"Failed to list tags: {e}", None)
         formatted_tags = []
         for tag in tags:
             formatted_tags.append({
@@ -1235,7 +1320,9 @@ class ProjEB:
         )
 
 def main():
-    parser = argparse.ArgumentParser(description='ProjEB - Project Electronic Book')
+    parser = _ProjEBArgumentParser(
+        description='ProjEB - Project Electronic Book'
+    )
     parser.add_argument('--api', action='store_true', help='Run in API mode')
     subparsers = parser.add_subparsers(dest='command', help='Commands')
 
@@ -1358,19 +1445,42 @@ def main():
     args = parser.parse_args()
 
     if args.command == 'help':
-        if not args.api:
+        if args.api:
+            _emit_api_json({
+                'message': 'ProjEB help',
+                'data': {'usage': parser.format_help()},
+            })
+        else:
             parser.print_help()
         sys.exit(0)
     if args.command == 'version':
-        if not args.api:
+        if args.api:
+            _emit_api_json({
+                'message': f'ProjEB version {PROJEB_VERSION}',
+                'data': {'version': PROJEB_VERSION},
+            })
+        else:
             print(f"ProjEB version {PROJEB_VERSION}")
         sys.exit(0)
     if not args.command:
-        parser.print_help()
+        if args.api:
+            _emit_api_json({
+                'message': 'No command specified',
+                'data': None,
+            })
+        else:
+            parser.print_help()
         sys.exit(1)
 
     # Initialize ProjEB
-    peb = ProjEB(api_mode=args.api)
+    try:
+        peb = ProjEB(api_mode=args.api)
+    except RuntimeError as e:
+        if args.api:
+            _emit_api_json({'message': str(e), 'data': None})
+        else:
+            sys.stderr.write(f"Error: {e}\n")
+        sys.exit(1)
 
     try:
         # Execute command
@@ -1415,12 +1525,19 @@ def main():
         elif args.command == 'restore':
             result = peb.restore(args)
         else:
-            parser.print_help()
+            if args.api:
+                _emit_api_json({
+                    'message': f'Unknown command: {args.command}',
+                    'data': None,
+                })
+            else:
+                parser.print_help()
             sys.exit(1)
 
-        # Return result if in API mode
         if args.api:
+            _emit_api_json(result)
             sys.exit(0 if result.get('data') is not None else 1)
+        sys.exit(0 if peb._last_ok else 1)
     finally:
         if peb.db is not None:
             peb.db.close()

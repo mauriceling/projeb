@@ -229,8 +229,8 @@ use_peb.bat
 ## API Mode
 
 ProjEB can run in two modes:
-- CLI mode (default): Results displayed on screen
-- API mode: Returns `{"message": ..., "data": ...}` when called programmatically (`ProjEB(api_mode=True)`), and exits `0` on success (`data is not None`) or `1` on failure when invoked from the CLI:
+- **CLI mode (default):** Results displayed on screen; exits `0` on success and `1` on command or configuration failures (writing configuration and database diagnostics to `stderr` without raw Python tracebacks).
+- **API mode:** Returns `{"message": ..., "data": ...}` when called programmatically (`ProjEB(api_mode=True)`). When invoked as a subprocess via `--api`, emits deterministic JSON (`{"data": ..., "message": ...}`) to `stdout`, writes warnings and error diagnostics only to `stderr`, and exits `0` on success (`data` is non-null) or `1` on failure (`data` is `null`) across all subcommands:
 ```bash
 python peb.py --api <command>
 ```
