@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import zipfile
 
-PROJEB_VERSION = "0.4.0"
+PROJEB_VERSION = "0.4.1"
 
 
 def _emit_api_json(payload):

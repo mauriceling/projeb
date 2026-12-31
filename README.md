@@ -269,8 +269,15 @@ projeb/
 ├── configuration.ini   # Configuration file
 ├── requirements.txt    # Dependencies
 ├── use_peb.bat         # Windows CLI wrapper and sample workflow
-├── test_peb.py         # Unit tests
-└── test_use_peb.py     # CLI and batch integration tests
+└── tests/              # Modular unittest suite
+    ├── helpers.py      # Shared fixtures, Args, and CLI runner
+    ├── test_core.py
+    ├── test_tags.py
+    ├── test_attachments.py
+    ├── test_import_export.py
+    ├── test_backup_restore.py
+    ├── test_config_api.py
+    └── test_cli_e2e.py
 ```
 
 ## Requirements
