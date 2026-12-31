@@ -470,7 +470,7 @@ class TestProjEBCLIE2E(ProjEBCLITestCase):
     def test_cli_subprocess_api_json_and_exit_codes(self):
         """Subprocess --api emits JSON; CLI and --api exit 1/2 on errors."""
         ver = self.assert_api_json(self.run_peb('--api', 'version'), 0)
-        self.assertEqual(ver['data']['version'], '0.5.0')
+        self.assertEqual(ver['data']['version'], '0.6.0')
         hlp = self.assert_api_json(self.run_peb('--api', 'help'), 0)
         self.assertIn('usage', hlp['data'])
 

@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import zipfile
 
-PROJEB_VERSION = "0.5.0"
+PROJEB_VERSION = "0.6.0"
 
 
 def _emit_api_json(payload):
@@ -740,8 +740,23 @@ class ProjEB:
         except ValueError as e:
             return self._output(f"Failed to create note: {e}", None)
 
+        supersedes = getattr(args, 'supersedes', None)
+        if supersedes is not None and (
+            not isinstance(supersedes, int)
+            or isinstance(supersedes, bool)
+            or supersedes <= 0
+        ):
+            return self._output(
+                "Failed to create note: Invalid --supersedes note ID",
+                None,
+            )
+
         note_id = self.db.create_note(
-            entry_id, args.content, attachments, author=author
+            entry_id,
+            args.content,
+            attachments,
+            author=author,
+            supersedes_note_id=supersedes,
         )
         
         failed_tags = []
@@ -786,6 +801,7 @@ class ProjEB:
                 'Content': note[2],
                 'Created': note[3],
                 'Author': note[4],
+                'SupersedesNoteID': note[5],
                 'Attachments': counts.get(note[0], 0),
             })
         return self._output("Notes:", formatted_notes)
@@ -852,6 +868,7 @@ class ProjEB:
                 'EntryID': row[3],
                 'NoteID': row[4],
                 'Created': row[5],
+                'SHA256': row[6],
             })
         return self._output("Attachments:", formatted)
 
@@ -1139,6 +1156,11 @@ class ProjEB:
                 skipped_parts.append(
                     f"{summary['skipped_attachments']} attachment(s)"
                 )
+            skipped_entry_links = summary.get('skipped_entry_links', 0)
+            if skipped_entry_links:
+                skipped_parts.append(
+                    f"{skipped_entry_links} entry link(s)"
+                )
             if skipped_parts:
                 sys.stderr.write(
                     "Warning: Skipped duplicate "
@@ -1160,6 +1182,7 @@ class ProjEB:
                 'skipped_entries': summary['skipped_entries'],
                 'skipped_notes': summary['skipped_notes'],
                 'skipped_attachments': summary['skipped_attachments'],
+                'skipped_entry_links': skipped_entry_links,
             }
             return self._output("Data imported successfully", data)
         except (ValueError, OSError, sqlite3.Error) as e:
@@ -1689,6 +1712,171 @@ class ProjEB:
             {'tag_id': tag_id, 'entry_id': entry[0]}
         )
 
+    def verify(self, args):
+        """Verify database, FK, errata, and attachment SHA-256 integrity."""
+        backfill = bool(getattr(args, 'backfill_checksums', False))
+        try:
+            report = self.db.verify_integrity(backfill_checksums=backfill)
+        except (sqlite3.Error, OSError) as e:
+            return self._output(f"Verification failed: {e}", None)
+
+        if report['missing_checksums']:
+            sys.stderr.write(
+                "Hint: Run 'peb.py verify --backfill-checksums' to compute "
+                "SHA-256 digests for legacy attachments.\n"
+            )
+        msg = (
+            "Verification passed"
+            if report['ok']
+            else "Verification failed: integrity issues detected"
+        )
+        if not self.api_mode:
+            rows = [
+                {'Check': 'Integrity Check',
+                 'Result': ', '.join(report['integrity_check'])},
+                {'Check': 'Attachments Checked',
+                 'Result': report['attachments_checked']},
+                {'Check': 'Backfilled Checksums',
+                 'Result': report['backfilled_checksums']},
+                {'Check': 'Foreign Key Errors',
+                 'Result': len(report['foreign_key_errors'])},
+                {'Check': 'Errata Errors',
+                 'Result': len(report['errata_errors'])},
+                {'Check': 'Unsafe Paths',
+                 'Result': len(report['unsafe_paths'])},
+                {'Check': 'Missing Files',
+                 'Result': len(report['missing_files'])},
+                {'Check': 'Orphan Files',
+                 'Result': len(report['orphan_files'])},
+                {'Check': 'Checksum Mismatches',
+                 'Result': len(report['checksum_mismatches'])},
+                {'Check': 'Missing Checksums',
+                 'Result': len(report['missing_checksums'])},
+            ]
+            print(tabulate(rows, headers='keys', tablefmt='grid'))
+            print(msg)
+            self._last_ok = bool(report['ok'])
+            return None
+        out = self._output(msg, report)
+        self._last_ok = bool(report['ok'])
+        return out
+
+    def link_entries(self, args):
+        """Create a provenance link between two entries."""
+        src_id = getattr(args, 'source_entry_id', None)
+        tgt_id = getattr(args, 'target_entry_id', None)
+        raw_type = getattr(args, 'link_type', None)
+        if (
+            not isinstance(src_id, int)
+            or isinstance(src_id, bool)
+            or not isinstance(tgt_id, int)
+            or isinstance(tgt_id, bool)
+        ):
+            return self._output(
+                "Failed to link entries: Entry IDs must be integers", None
+            )
+        if src_id == tgt_id:
+            return self._output(
+                "Failed to link entries: Cannot link an entry to itself",
+                None,
+            )
+        if raw_type is not None:
+            if not isinstance(raw_type, str) or '\x00' in raw_type:
+                return self._output(
+                    "Failed to link entries: Invalid link type", None
+                )
+            link_type = raw_type.strip()
+            if not link_type:
+                return self._output(
+                    "Failed to link entries: Link type cannot be empty",
+                    None,
+                )
+        else:
+            link_type = 'related'
+
+        link_id = self.db.create_entry_link(
+            src_id, tgt_id, link_type=link_type
+        )
+        if not link_id:
+            return self._output("Failed to link entries", None)
+        return self._output(
+            "Entries linked successfully",
+            {
+                'id': link_id,
+                'source_entry_id': src_id,
+                'target_entry_id': tgt_id,
+                'link_type': link_type,
+            },
+        )
+
+    def unlink_entries(self, args):
+        """Remove provenance link(s) between two entries."""
+        src_id = getattr(args, 'source_entry_id', None)
+        tgt_id = getattr(args, 'target_entry_id', None)
+        raw_type = getattr(args, 'link_type', None)
+        if (
+            not isinstance(src_id, int)
+            or isinstance(src_id, bool)
+            or not isinstance(tgt_id, int)
+            or isinstance(tgt_id, bool)
+        ):
+            return self._output(
+                "Failed to unlink entries: Entry IDs must be integers", None
+            )
+        link_type = None
+        if raw_type is not None:
+            if not isinstance(raw_type, str) or '\x00' in raw_type:
+                return self._output(
+                    "Failed to unlink entries: Invalid link type", None
+                )
+            link_type = raw_type.strip()
+            if not link_type:
+                return self._output(
+                    "Failed to unlink entries: Link type cannot be empty",
+                    None,
+                )
+
+        removed = self.db.delete_entry_link(
+            src_id, tgt_id, link_type=link_type
+        )
+        if removed is None:
+            return self._output("Failed to unlink entries", None)
+        if removed == 0:
+            return self._output(
+                "Failed to unlink entries: No matching link found", None
+            )
+        return self._output(
+            f"Removed {removed} entry link(s)", {'removed': removed}
+        )
+
+    def list_entry_links(self, args):
+        """List provenance links for an entry."""
+        entry, err = self._resolve_entry(
+            getattr(args, 'entry_id', None),
+            getattr(args, 'notebook', None),
+            getattr(args, 'notebook_id', None),
+            getattr(args, 'entry', None),
+        )
+        if err:
+            return self._output(f"Failed to list entry links: {err}", None)
+        try:
+            rows = self.db.get_entry_links(entry[0])
+        except (sqlite3.Error, ValueError) as e:
+            return self._output(f"Failed to list entry links: {e}", None)
+
+        formatted = []
+        for row in rows:
+            formatted.append({
+                'ID': row[0],
+                'Direction': row[1],
+                'SourceEntryID': row[2],
+                'TargetEntryID': row[3],
+                'LinkType': row[4],
+                'Created': row[5],
+                'LinkedEntryTitle': row[6],
+            })
+        return self._output("Entry links:", formatted)
+
 def main():
     parser = _ProjEBArgumentParser(
         description='ProjEB - Project Electronic Book'
@@ -1795,6 +1983,11 @@ def main():
         '--author',
         help='Author name (overrides [user] name in configuration.ini)',
     )
+    note_create.add_argument(
+        '--supersedes',
+        type=int,
+        help='ID of an earlier note in the same entry that this supersedes',
+    )
 
     note_list = subparsers.add_parser('list-notes', help='List notes for an entry')
     note_list.add_argument('--entry-id', type=int, help='Entry ID')
@@ -1865,6 +2058,77 @@ def main():
     )
     restore_parser = subparsers.add_parser('restore', help='Restore from backup')
     restore_parser.add_argument('--backup-file', required=True, help='Backup file path')
+
+    # Integrity verification & entry provenance links
+    verify_parser = subparsers.add_parser(
+        'verify',
+        help='Verify database, FK, errata, and attachment SHA-256 integrity',
+    )
+    verify_parser.add_argument(
+        '--backfill-checksums',
+        action='store_true',
+        help='Compute and store missing SHA-256 digests for legacy files',
+    )
+
+    link_parser = subparsers.add_parser(
+        'link-entries',
+        help='Create a provenance link between two entries',
+    )
+    link_parser.add_argument(
+        '--source-entry-id',
+        type=int,
+        required=True,
+        help='Source entry ID',
+    )
+    link_parser.add_argument(
+        '--target-entry-id',
+        type=int,
+        required=True,
+        help='Target entry ID',
+    )
+    link_parser.add_argument(
+        '--link-type',
+        default='related',
+        help="Link relationship type (default: 'related')",
+    )
+
+    unlink_parser = subparsers.add_parser(
+        'unlink-entries',
+        help='Remove provenance link(s) between two entries',
+    )
+    unlink_parser.add_argument(
+        '--source-entry-id',
+        type=int,
+        required=True,
+        help='Source entry ID',
+    )
+    unlink_parser.add_argument(
+        '--target-entry-id',
+        type=int,
+        required=True,
+        help='Target entry ID',
+    )
+    unlink_parser.add_argument(
+        '--link-type',
+        help='Specific link type to remove (omit to remove all links)',
+    )
+
+    links_list_parser = subparsers.add_parser(
+        'list-entry-links',
+        help='List provenance links for an entry',
+    )
+    links_list_parser.add_argument(
+        '--entry-id', type=int, help='Entry ID'
+    )
+    links_list_parser.add_argument(
+        '--notebook', help='Notebook name (with --entry)'
+    )
+    links_list_parser.add_argument(
+        '--notebook-id', type=int, help='Notebook ID (with --entry)'
+    )
+    links_list_parser.add_argument(
+        '--entry', help='Entry title (with --notebook or --notebook-id)'
+    )
 
     # Parse arguments
     args = parser.parse_args()
@@ -1955,6 +2219,14 @@ def main():
             result = peb.backup(args)
         elif args.command == 'restore':
             result = peb.restore(args)
+        elif args.command == 'verify':
+            result = peb.verify(args)
+        elif args.command == 'link-entries':
+            result = peb.link_entries(args)
+        elif args.command == 'unlink-entries':
+            result = peb.unlink_entries(args)
+        elif args.command == 'list-entry-links':
+            result = peb.list_entry_links(args)
         else:
             if args.api:
                 _emit_api_json({
@@ -1967,7 +2239,9 @@ def main():
 
         if args.api:
             _emit_api_json(result)
-            sys.exit(0 if result.get('data') is not None else 1)
+            sys.exit(
+                0 if (result.get('data') is not None and peb._last_ok) else 1
+            )
         sys.exit(0 if peb._last_ok else 1)
     finally:
         if peb.db is not None:

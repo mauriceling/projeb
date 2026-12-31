@@ -282,6 +282,7 @@ class TestProjEBAttachments(ProjEBTestCase):
                 'EntryID',
                 'NoteID',
                 'Created',
+                'SHA256',
             },
         )
         self.assertEqual(att_row['OriginalName'], 'report,2026.bin')

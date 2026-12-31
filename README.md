@@ -22,7 +22,7 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 
 ### Note Management
 - Add notes to existing entries (by `--entry-id` or `--notebook`/`--notebook-id` + `--entry`)
-- Support for text content and attachments
+- Support for text content, attachments, and erratum links (`--supersedes <note_id>`)
 - Tag-based organization
 - Chronological tracking
 
@@ -49,7 +49,7 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 - Atomic JSON import with relationship remapping
 - ZIP backup and restore (database + attachments; default timestamped file or custom `--output` path)
 - Enforced SQLite foreign keys (`PRAGMA foreign_keys = ON`), versioned `PRAGMA user_version` schema migrations with automatic pre-migration backups, UTC ISO-8601 timestamps (`...Z`), and optional author attribution
-- Data integrity protection
+- Attachment SHA-256 checksums, `verify` integrity checks (`--backfill-checksums` for legacy files), and entry-to-entry provenance links (`link-entries`, `unlink-entries`, `list-entry-links`)
 
 ## Installation
 
@@ -154,9 +154,23 @@ Notes can target an entry via `--notebook` (or `--notebook-id`) + `--entry`, or 
 python peb.py create-note --notebook "Lab Work 2025" --entry "Experiment 001" --content "Updated protocol" --attachment "data.csv" --tags "protocol"
 ```
 
-2. List notes for an entry (includes `Attachments` counts):
+2. List notes for an entry (includes `SupersedesNoteID` and `Attachments` counts):
 ```bash
 python peb.py list-notes --notebook "Lab Work 2025" --entry "Experiment 001"
+```
+
+3. Append an erratum note that supersedes an earlier note in the same entry:
+```bash
+python peb.py create-note --entry-id 1 --content "Corrected measurement" --supersedes 1
+```
+
+### Entry Provenance Links
+
+Link related entries (`--link-type` defaults to `related`), list links for an entry, or remove links:
+```bash
+python peb.py link-entries --source-entry-id 1 --target-entry-id 2 --link-type "derived_from"
+python peb.py list-entry-links --entry-id 1
+python peb.py unlink-entries --source-entry-id 1 --target-entry-id 2 --link-type "derived_from"
 ```
 
 ### Attachment Retrieval
@@ -235,6 +249,12 @@ python peb.py backup --output "custom_backup.zip"
 python peb.py restore --backup-file "backups/backup_20250401_120000.zip"
 ```
 
+5. Verify database, foreign-key, errata, and attachment SHA-256 integrity (use `--backfill-checksums` to populate missing digests for legacy attachments):
+```bash
+python peb.py verify
+python peb.py verify --backfill-checksums
+```
+
 ## Sample Workflow
 
 A Windows batch script (`use_peb.bat`) supports two modes:
@@ -282,7 +302,9 @@ projeb/
     ├── test_import_export.py
     ├── test_backup_restore.py
     ├── test_config_api.py
-    └── test_cli_e2e.py
+    ├── test_cli_e2e.py
+    ├── test_migrations.py
+    └── test_integrity_errata.py
 ```
 
 ## Requirements

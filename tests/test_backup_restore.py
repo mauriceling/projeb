@@ -431,7 +431,7 @@ class TestProjEBBackupRestore(ProjEBTestCase):
         )
 
     def test_restore_legacy_v0_backup_auto_migrates(self):
-        """Restoring a legacy v0 DB backup migrates to v1 with backup_dir."""
+        """Restoring a legacy v0 DB backup migrates to v2 with backup_dir."""
         from tests.test_migrations import _create_legacy_v0_db
 
         v0_db = self.base_dir / 'v0_src.db'
@@ -443,13 +443,13 @@ class TestProjEBBackupRestore(ProjEBTestCase):
         res = self.peb.restore(Args(backup_file=str(zip_path)))
         self.assert_ok(res, 'Restore completed successfully')
         self.assertEqual(
-            self.peb.db.conn.execute("PRAGMA user_version").fetchone()[0], 1
+            self.peb.db.conn.execute("PRAGMA user_version").fetchone()[0], 2
         )
         self.assertEqual(
             self.peb.db.conn.execute("PRAGMA foreign_keys").fetchone()[0], 1
         )
         self.assertIsNotNone(self.peb.db.get_notebook_by_name('LegacyNB'))
         pre_mig = list(
-            self.dirs['backups'].glob('*_pre_migration_v0_to_v1_*.db')
+            self.dirs['backups'].glob('*_pre_migration_v0_to_v2_*.db')
         )
         self.assertEqual(len(pre_mig), 1)

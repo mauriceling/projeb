@@ -53,6 +53,11 @@ class Args:
         self.file = None
         self.backup_file = None
         self.author = None
+        self.supersedes = None
+        self.backfill_checksums = False
+        self.source_entry_id = None
+        self.target_entry_id = None
+        self.link_type = None
         for key, value in kwargs.items():
             setattr(self, key, value)
 

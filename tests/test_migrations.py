@@ -177,7 +177,7 @@ class TestProjEBMigrationsAndConstraints(unittest.TestCase):
                 )
 
     def test_legacy_v0_migration_creates_backup_and_preserves_data(self):
-        """Legacy v0 DB migrates to v1 with pre-migration backup on stderr."""
+        """Legacy v0 DB migrates to v2 with pre-migration backup on stderr."""
         db_path = self.base_dir / 'legacy.db'
         bak_dir = self.base_dir / 'backups'
         att_dir = self.base_dir / 'attachments'
@@ -193,7 +193,7 @@ class TestProjEBMigrationsAndConstraints(unittest.TestCase):
             )
             try:
                 self.assertEqual(
-                    db.conn.execute("PRAGMA user_version").fetchone()[0], 1
+                    db.conn.execute("PRAGMA user_version").fetchone()[0], 2
                 )
                 self.assertEqual(
                     db.conn.execute("PRAGMA foreign_keys").fetchone()[0], 1
@@ -224,7 +224,7 @@ class TestProjEBMigrationsAndConstraints(unittest.TestCase):
 
         self.assertEqual(out.getvalue(), '')
         self.assertIn('Pre-migration database backup created:', err.getvalue())
-        backups = list(bak_dir.glob('legacy_pre_migration_v0_to_v1_*.db'))
+        backups = list(bak_dir.glob('legacy_pre_migration_v0_to_v2_*.db'))
         self.assertEqual(len(backups), 1)
         bak_conn = sqlite3.connect(str(backups[0]))
         try:
