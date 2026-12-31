@@ -103,3 +103,8 @@ venv.bak/
 # mypy
 .mypy_cache/
 *.db
+attachments/
+backups/
+exports/
+export_data.json
+test_data/

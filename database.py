@@ -1,14 +1,85 @@
 import sqlite3
+import hashlib
 import os
 import sys
 import datetime
 import shutil
+import tempfile
 import uuid
 from pathlib import Path
 
+SCHEMA_VERSION = 2
+BUSY_TIMEOUT_MS = 5000
+
+
 def _now():
-    """Return the current local time as 'YYYY-MM-DD HH:MM:SS.ffffff'."""
-    return datetime.datetime.now().isoformat(sep=' ')
+    """Return the current UTC time as 'YYYY-MM-DDTHH:MM:SS.ffffffZ'."""
+    return datetime.datetime.now(datetime.timezone.utc).strftime(
+        '%Y-%m-%dT%H:%M:%S.%fZ'
+    )
+
+
+def parse_timestamp(value):
+    """Parse UTC ISO-8601 ('...Z') or legacy naive ISO timestamps.
+
+    Compatible with Python 3.7+ (handles trailing 'Z'/'z' and arbitrary
+    fractional-second precision). Raises ValueError on invalid input.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid ISO-8601 timestamp: {value!r}")
+    text = value.strip()
+    if not text:
+        raise ValueError(f"Invalid ISO-8601 timestamp: {value!r}")
+
+    candidate = text
+    if candidate.endswith(('Z', 'z')):
+        candidate = candidate[:-1] + '+00:00'
+
+    try:
+        return datetime.datetime.fromisoformat(candidate)
+    except ValueError:
+        pass
+
+    # Python 3.7-3.10 fromisoformat only accepts 0, 3, or 6 fractional digits.
+    if '.' in candidate:
+        sep_idx = candidate.find('T')
+        if sep_idx == -1:
+            sep_idx = candidate.find(' ')
+        dot_idx = candidate.find('.', sep_idx if sep_idx != -1 else 0)
+        if dot_idx != -1:
+            tz_idx = len(candidate)
+            for idx in range(dot_idx + 1, len(candidate)):
+                if candidate[idx] in ('+', '-'):
+                    tz_idx = idx
+                    break
+            frac = candidate[dot_idx + 1:tz_idx]
+            if frac.isdigit():
+                norm_frac = (frac + '000000')[:6]
+                normalized = (
+                    candidate[:dot_idx + 1] + norm_frac + candidate[tz_idx:]
+                )
+                try:
+                    return datetime.datetime.fromisoformat(normalized)
+                except ValueError:
+                    pass
+
+    try:
+        return datetime.datetime.strptime(text, '%Y-%m-%d')
+    except ValueError:
+        pass
+    raise ValueError(f"Invalid ISO-8601 timestamp: {value!r}")
+
+
+def _normalize_author(author):
+    """Validate and normalize an optional author name."""
+    if author is None:
+        return None
+    if not isinstance(author, str) or '\x00' in author:
+        raise ValueError("Invalid author name")
+    stripped = author.strip()
+    if not stripped:
+        raise ValueError("Author name cannot be empty")
+    return stripped
 
 def _safe_unlink(path):
     """Remove a file, clearing read-only permissions first if needed."""
@@ -29,6 +100,7 @@ _EXPORT_TABLES = (
     'entry_tags',
     'note_tags',
     'attachments',
+    'entry_links',
 )
 
 def _is_int(value):
@@ -38,6 +110,57 @@ def _is_int(value):
 def _is_nonempty_str(value):
     """Return True if value is a non-blank string."""
     return isinstance(value, str) and value.strip() != ''
+
+def _escape_like(text):
+    """Escape LIKE wildcards (%, _, and \\) for ESCAPE '\\' queries."""
+    return (
+        text.replace('\\', '\\\\')
+        .replace('%', '\\%')
+        .replace('_', '\\_')
+    )
+
+def _compute_sha256(path):
+    """Compute lowercase SHA-256 hex digest of a file in 64 KiB chunks."""
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def _is_valid_sha256(value):
+    """Return True if value is a 64-character hex SHA-256 string."""
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in '0123456789abcdefABCDEF' for c in value)
+    )
+
+def _is_safe_stored_name(stored):
+    """Return True if stored_name is a safe single filename component."""
+    return (
+        isinstance(stored, str)
+        and bool(stored.strip())
+        and '\x00' not in stored
+        and ':' not in stored
+        and '/' not in stored
+        and '\\' not in stored
+        and stored not in ('.', '..')
+        and Path(stored).name == stored
+    )
+
+def _normalize_link_type(link_type):
+    """Validate and normalize an entry link_type string."""
+    if link_type is None:
+        return 'related'
+    if not isinstance(link_type, str) or '\x00' in link_type:
+        raise ValueError("Invalid link type")
+    stripped = link_type.strip()
+    if not stripped:
+        raise ValueError("Link type cannot be empty")
+    return stripped
 
 def _validate_import_payload(data):
     """Validate and normalize an import JSON payload before DB writes."""
@@ -71,6 +194,10 @@ def _validate_import_payload(data):
         created_at = row[3] if len(row) >= 4 else _now()
         if not _is_nonempty_str(created_at):
             raise ValueError(f"Invalid 'created_at' at 'notebooks[{i}]'")
+        try:
+            parse_timestamp(created_at)
+        except ValueError:
+            raise ValueError(f"Invalid 'created_at' at 'notebooks[{i}]'")
         raw_status = row[4] if len(row) == 5 else 'active'
         status = 'active' if raw_status is None else raw_status
         if status not in ('active', 'archived'):
@@ -79,14 +206,14 @@ def _validate_import_payload(data):
                 "(expected 'active' or 'archived')"
             )
         nb_ids.add(old_id)
-        notebooks.append((old_id, name, desc, created_at, status))
+        notebooks.append((old_id, name.strip(), desc, created_at, status))
 
     entry_ids = set()
     entries = []
     for i, row in enumerate(data.get('entries', [])):
-        if not isinstance(row, (list, tuple)) or len(row) not in (4, 5):
+        if not isinstance(row, (list, tuple)) or not (4 <= len(row) <= 6):
             raise ValueError(
-                f"Invalid row at 'entries[{i}]' (expected 4-5 elements)"
+                f"Invalid row at 'entries[{i}]' (expected 4-6 elements)"
             )
         old_id, old_nb_id, title, content = row[0], row[1], row[2], row[3]
         if not _is_int(old_id) or old_id in entry_ids:
@@ -101,18 +228,30 @@ def _validate_import_payload(data):
             raise ValueError(f"Invalid 'title' at 'entries[{i}]'")
         if content is not None and not isinstance(content, str):
             raise ValueError(f"Invalid 'content' at 'entries[{i}]'")
-        created_at = row[4] if len(row) == 5 else _now()
+        created_at = row[4] if len(row) >= 5 else _now()
         if not _is_nonempty_str(created_at):
             raise ValueError(f"Invalid 'created_at' at 'entries[{i}]'")
+        try:
+            parse_timestamp(created_at)
+        except ValueError:
+            raise ValueError(f"Invalid 'created_at' at 'entries[{i}]'")
+        raw_author = row[5] if len(row) == 6 else None
+        try:
+            author = _normalize_author(raw_author)
+        except ValueError:
+            raise ValueError(f"Invalid 'author' at 'entries[{i}]'")
         entry_ids.add(old_id)
-        entries.append((old_id, old_nb_id, title, content, created_at))
+        entries.append(
+            (old_id, old_nb_id, title.strip(), content, created_at, author)
+        )
 
     note_ids = set()
+    note_entry_map = {}
     notes = []
     for i, row in enumerate(data.get('notes', [])):
-        if not isinstance(row, (list, tuple)) or len(row) not in (3, 4):
+        if not isinstance(row, (list, tuple)) or not (3 <= len(row) <= 6):
             raise ValueError(
-                f"Invalid row at 'notes[{i}]' (expected 3-4 elements)"
+                f"Invalid row at 'notes[{i}]' (expected 3-6 elements)"
             )
         old_id, old_entry_id, content = row[0], row[1], row[2]
         if not _is_int(old_id) or old_id in note_ids:
@@ -125,11 +264,60 @@ def _validate_import_payload(data):
             )
         if not isinstance(content, str):
             raise ValueError(f"Invalid 'content' at 'notes[{i}]'")
-        created_at = row[3] if len(row) == 4 else _now()
+        created_at = row[3] if len(row) >= 4 else _now()
         if not _is_nonempty_str(created_at):
             raise ValueError(f"Invalid 'created_at' at 'notes[{i}]'")
+        try:
+            parse_timestamp(created_at)
+        except ValueError:
+            raise ValueError(f"Invalid 'created_at' at 'notes[{i}]'")
+        raw_author = row[4] if len(row) >= 5 else None
+        try:
+            author = _normalize_author(raw_author)
+        except ValueError:
+            raise ValueError(f"Invalid 'author' at 'notes[{i}]'")
+        supersedes_id = row[5] if len(row) == 6 else None
+        if supersedes_id is not None:
+            if not _is_int(supersedes_id):
+                raise ValueError(
+                    f"Invalid 'supersedes_note_id' at 'notes[{i}]'"
+                )
+            if supersedes_id == old_id:
+                raise ValueError(
+                    f"Self-superseding note id={old_id} at 'notes[{i}]'"
+                )
         note_ids.add(old_id)
-        notes.append((old_id, old_entry_id, content, created_at))
+        note_entry_map[old_id] = old_entry_id
+        notes.append(
+            (old_id, old_entry_id, content, created_at, author, supersedes_id)
+        )
+
+    sup_map = {}
+    for i, (old_id, old_entry_id, _, _, _, supersedes_id) in enumerate(notes):
+        if supersedes_id is None:
+            continue
+        if supersedes_id not in note_ids:
+            raise ValueError(
+                f"Dangling supersedes_note_id={supersedes_id} at 'notes[{i}]'"
+            )
+        if note_entry_map[supersedes_id] != old_entry_id:
+            raise ValueError(
+                f"Cross-entry supersedes_note_id={supersedes_id} "
+                f"at 'notes[{i}]'"
+            )
+        sup_map[old_id] = supersedes_id
+
+    for start_id in sup_map:
+        seen = {start_id}
+        curr = sup_map[start_id]
+        while curr in sup_map:
+            if curr in seen:
+                raise ValueError(
+                    f"Cycle detected in notes.supersedes_note_id "
+                    f"at note id={curr}"
+                )
+            seen.add(curr)
+            curr = sup_map[curr]
 
     tag_ids = set()
     tags = []
@@ -194,27 +382,19 @@ def _validate_import_payload(data):
     att_ids = set()
     attachments = []
     for i, row in enumerate(data.get('attachments', [])):
-        if not isinstance(row, (list, tuple)) or len(row) != 6:
+        if not isinstance(row, (list, tuple)) or len(row) not in (6, 7):
             raise ValueError(
-                f"Invalid row at 'attachments[{i}]' (expected 6 elements)"
+                f"Invalid row at 'attachments[{i}]' (expected 6-7 elements)"
             )
-        old_id, orig, stored, old_entry_id, old_note_id, created_at = row
+        old_id, orig, stored, old_entry_id, old_note_id, created_at = row[:6]
+        raw_sha256 = row[6] if len(row) == 7 else None
         if not _is_int(old_id) or old_id in att_ids:
             raise ValueError(f"Invalid or duplicate id at 'attachments[{i}]'")
         if not _is_nonempty_str(orig):
             raise ValueError(
                 f"Invalid 'original_name' at 'attachments[{i}]'"
             )
-        if (
-            not isinstance(stored, str)
-            or not stored.strip()
-            or '\x00' in stored
-            or ':' in stored
-            or '/' in stored
-            or '\\' in stored
-            or stored in ('.', '..')
-            or Path(stored).name != stored
-        ):
+        if not _is_safe_stored_name(stored):
             raise ValueError(
                 f"Invalid stored_name '{stored}' at 'attachments[{i}]'"
             )
@@ -239,9 +419,67 @@ def _validate_import_payload(data):
                 )
         if not _is_nonempty_str(created_at):
             raise ValueError(f"Invalid 'created_at' at 'attachments[{i}]'")
+        try:
+            parse_timestamp(created_at)
+        except ValueError:
+            raise ValueError(f"Invalid 'created_at' at 'attachments[{i}]'")
+        if raw_sha256 is not None:
+            if not _is_valid_sha256(raw_sha256):
+                raise ValueError(
+                    f"Invalid 'sha256' at 'attachments[{i}]'"
+                )
+            sha256 = raw_sha256.lower()
+        else:
+            sha256 = None
         att_ids.add(old_id)
         attachments.append(
-            (old_id, orig, stored, old_entry_id, old_note_id, created_at)
+            (
+                old_id,
+                orig,
+                stored,
+                old_entry_id,
+                old_note_id,
+                created_at,
+                sha256,
+            )
+        )
+
+    link_ids = set()
+    entry_links = []
+    for i, row in enumerate(data.get('entry_links', [])):
+        if not isinstance(row, (list, tuple)) or len(row) not in (4, 5):
+            raise ValueError(
+                f"Invalid row at 'entry_links[{i}]' (expected 4-5 elements)"
+            )
+        old_id, old_src, old_tgt, raw_link_type = row[:4]
+        if not _is_int(old_id) or old_id in link_ids:
+            raise ValueError(f"Invalid or duplicate id at 'entry_links[{i}]'")
+        if not _is_int(old_src) or old_src not in entry_ids:
+            raise ValueError(
+                f"Invalid or dangling source_entry_id at 'entry_links[{i}]'"
+            )
+        if not _is_int(old_tgt) or old_tgt not in entry_ids:
+            raise ValueError(
+                f"Invalid or dangling target_entry_id at 'entry_links[{i}]'"
+            )
+        if old_src == old_tgt:
+            raise ValueError(
+                f"Self-link entry id={old_src} at 'entry_links[{i}]'"
+            )
+        try:
+            link_type = _normalize_link_type(raw_link_type)
+        except ValueError:
+            raise ValueError(f"Invalid 'link_type' at 'entry_links[{i}]'")
+        created_at = row[4] if len(row) == 5 else _now()
+        if not _is_nonempty_str(created_at):
+            raise ValueError(f"Invalid 'created_at' at 'entry_links[{i}]'")
+        try:
+            parse_timestamp(created_at)
+        except ValueError:
+            raise ValueError(f"Invalid 'created_at' at 'entry_links[{i}]'")
+        link_ids.add(old_id)
+        entry_links.append(
+            (old_id, old_src, old_tgt, link_type, created_at)
         )
 
     return {
@@ -252,121 +490,677 @@ def _validate_import_payload(data):
         'entry_tags': entry_tags,
         'note_tags': note_tags,
         'attachments': attachments,
+        'entry_links': entry_links,
     }
 
 class Database:
-    def __init__(self, db_file, attachments_dir=None):
+    _MIGRATIONS = ((1, '_migrate_v0_to_v1'), (2, '_migrate_v1_to_v2'))
+
+    def __init__(self, db_file, attachments_dir=None, backup_dir=None):
         self.db_file = db_file
         self.attachments_dir = (
             Path(attachments_dir) if attachments_dir is not None else None
         )
+        self.backup_dir = (
+            Path(backup_dir) if backup_dir is not None else None
+        )
         self.conn = None
-        self.create_database()
+        try:
+            self.create_database()
+        except Exception:
+            self.close()
+            raise
 
     def connect(self):
         """Return the active database connection, creating one if needed."""
         if self.conn is not None:
             return self.conn
+        conn = None
         try:
-            self.conn = sqlite3.connect(self.db_file)
+            conn = sqlite3.connect(self.db_file)
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA foreign_keys = ON")
+            self.conn = conn
             return self.conn
         except sqlite3.Error as e:
-            print(f"Error connecting to database: {e}")
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            sys.stderr.write(f"Error connecting to database: {e}\n")
             self.conn = None
             return None
 
-    def create_database(self):
-        """Create database tables if they don't exist."""
-        sql_create_notebooks = """
-        CREATE TABLE IF NOT EXISTS notebooks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL,
-            description TEXT,
-            created_at TIMESTAMP NOT NULL,
-            status TEXT DEFAULT 'active'
-        );"""
+    def _get_user_version(self, conn):
+        """Return the integer PRAGMA user_version of the database."""
+        return conn.execute("PRAGMA user_version").fetchone()[0]
 
-        sql_create_entries = """
-        CREATE TABLE IF NOT EXISTS entries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            notebook_id INTEGER,
-            title TEXT NOT NULL,
-            content TEXT,
-            created_at TIMESTAMP NOT NULL,
-            FOREIGN KEY (notebook_id) REFERENCES notebooks (id),
-            UNIQUE(notebook_id, title)
-        );"""
+    def _list_user_tables(self, conn):
+        """Return non-internal table names present in the database."""
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        return [row[0] for row in rows]
 
-        sql_create_notes = """
-        CREATE TABLE IF NOT EXISTS notes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            entry_id INTEGER,
-            content TEXT NOT NULL,
-            created_at TIMESTAMP NOT NULL,
-            FOREIGN KEY (entry_id) REFERENCES entries (id)
-        );"""
+    def _check_legacy_fk_integrity(self, conn):
+        """Verify legacy v0 tables have no NULL/orphan FK rows."""
+        existing = set(self._list_user_tables(conn))
+        issues = []
 
-        sql_create_tags = """
-        CREATE TABLE IF NOT EXISTS tags (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL,
-            description TEXT
-        );"""
+        def _record(label, bad_ids):
+            if bad_ids:
+                sample = ', '.join(str(x) for x in bad_ids[:5])
+                more = '...' if len(bad_ids) > 5 else ''
+                issues.append(
+                    f"{label}: {len(bad_ids)} row(s) (ids: {sample}{more})"
+                )
 
-        sql_create_attachments = """
-        CREATE TABLE IF NOT EXISTS attachments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            original_name TEXT NOT NULL,
-            stored_name TEXT NOT NULL,
-            entry_id INTEGER,
-            note_id INTEGER,
-            created_at TIMESTAMP NOT NULL,
-            FOREIGN KEY (entry_id) REFERENCES entries (id),
-            FOREIGN KEY (note_id) REFERENCES notes (id)
-        );"""
+        if 'entries' in existing:
+            if 'notebooks' not in existing:
+                rows = conn.execute(
+                    "SELECT id FROM entries ORDER BY id"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM entries WHERE notebook_id IS NULL "
+                    "OR notebook_id NOT IN (SELECT id FROM notebooks) "
+                    "ORDER BY id"
+                ).fetchall()
+            _record(
+                "entries with missing/orphan notebook_id", [r[0] for r in rows]
+            )
 
-        sql_create_entry_tags = """
-        CREATE TABLE IF NOT EXISTS entry_tags (
-            entry_id INTEGER,
-            tag_id INTEGER,
-            FOREIGN KEY (entry_id) REFERENCES entries (id),
-            FOREIGN KEY (tag_id) REFERENCES tags (id),
-            PRIMARY KEY (entry_id, tag_id)
-        );"""
+        if 'notes' in existing:
+            if 'entries' not in existing:
+                rows = conn.execute(
+                    "SELECT id FROM notes ORDER BY id"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM notes WHERE entry_id IS NULL "
+                    "OR entry_id NOT IN (SELECT id FROM entries) "
+                    "ORDER BY id"
+                ).fetchall()
+            _record("notes with missing/orphan entry_id", [r[0] for r in rows])
 
-        sql_create_note_tags = """
-        CREATE TABLE IF NOT EXISTS note_tags (
-            note_id INTEGER,
-            tag_id INTEGER,
-            FOREIGN KEY (note_id) REFERENCES notes (id),
-            FOREIGN KEY (tag_id) REFERENCES tags (id),
-            PRIMARY KEY (note_id, tag_id)
-        );"""
+        if 'attachments' in existing:
+            conds = ["(entry_id IS NULL) = (note_id IS NULL)"]
+            if 'entries' in existing:
+                conds.append(
+                    "(entry_id IS NOT NULL AND entry_id NOT IN "
+                    "(SELECT id FROM entries))"
+                )
+            else:
+                conds.append("entry_id IS NOT NULL")
+            if 'notes' in existing:
+                conds.append(
+                    "(note_id IS NOT NULL AND note_id NOT IN "
+                    "(SELECT id FROM notes))"
+                )
+            else:
+                conds.append("note_id IS NOT NULL")
+            rows = conn.execute(
+                "SELECT id FROM attachments WHERE "
+                + " OR ".join(conds)
+                + " ORDER BY id"
+            ).fetchall()
+            _record(
+                "attachments with invalid/orphan parent",
+                [r[0] for r in rows],
+            )
 
-        conn = self.connect()
-        if conn is not None:
+        if 'entry_tags' in existing:
+            e_cond = (
+                "entry_id NOT IN (SELECT id FROM entries)"
+                if 'entries' in existing else "1 = 1"
+            )
+            t_cond = (
+                "tag_id NOT IN (SELECT id FROM tags)"
+                if 'tags' in existing else "1 = 1"
+            )
+            rows = conn.execute(
+                "SELECT entry_id, tag_id FROM entry_tags "
+                f"WHERE entry_id IS NULL OR tag_id IS NULL "
+                f"OR {e_cond} OR {t_cond}"
+            ).fetchall()
+            if rows:
+                issues.append(
+                    f"entry_tags with orphan/NULL keys: {len(rows)} row(s)"
+                )
+
+        if 'note_tags' in existing:
+            n_cond = (
+                "note_id NOT IN (SELECT id FROM notes)"
+                if 'notes' in existing else "1 = 1"
+            )
+            t_cond = (
+                "tag_id NOT IN (SELECT id FROM tags)"
+                if 'tags' in existing else "1 = 1"
+            )
+            rows = conn.execute(
+                "SELECT note_id, tag_id FROM note_tags "
+                f"WHERE note_id IS NULL OR tag_id IS NULL "
+                f"OR {n_cond} OR {t_cond}"
+            ).fetchall()
+            if rows:
+                issues.append(
+                    f"note_tags with orphan/NULL keys: {len(rows)} row(s)"
+                )
+
+        if issues:
+            raise sqlite3.IntegrityError(
+                "Cannot migrate database: integrity violation(s) found — "
+                + "; ".join(issues)
+                + ". Repair orphan/invalid rows before upgrading."
+            )
+
+    def _create_pre_migration_backup(self, conn, from_version, to_version):
+        """Create an atomic SQLite snapshot before schema migrations."""
+        if str(self.db_file) == ':memory:':
+            return None
+        db_path = Path(self.db_file)
+        if not db_path.is_file():
+            return None
+
+        target_dir = (
+            self.backup_dir if self.backup_dir is not None else db_path.parent
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+            '%Y%m%dT%H%M%SZ'
+        )
+        base_name = (
+            f"{db_path.stem}_pre_migration_"
+            f"v{from_version}_to_v{to_version}_{stamp}"
+        )
+        backup_path = target_dir / f"{base_name}.db"
+        counter = 1
+        while backup_path.exists():
+            backup_path = target_dir / f"{base_name}_{counter}.db"
+            counter += 1
+
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='wb',
+                dir=str(target_dir),
+                prefix='.projeb_migbak_',
+                suffix='.tmp',
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+            dst_conn = sqlite3.connect(str(tmp_path))
             try:
-                c = conn.cursor()
-                c.execute(sql_create_notebooks)
-                c.execute(sql_create_entries)
-                c.execute(sql_create_notes)
-                c.execute(sql_create_tags)
-                c.execute(sql_create_attachments)
-                c.execute(sql_create_entry_tags)
-                c.execute(sql_create_note_tags)
-                conn.commit()
-                return True
-            except sqlite3.Error as e:
-                if conn.in_transaction:
-                    conn.rollback()
-                sys.stderr.write(f"Error creating database tables: {e}\n")
-                return False
-        else:
+                conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+            os.replace(str(tmp_path), str(backup_path))
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                _safe_unlink(tmp_path)
+                if tmp_path.exists():
+                    sys.stderr.write(
+                        f"Warning: could not remove temp file {tmp_path}\n"
+                    )
+
+        sys.stderr.write(
+            f"Pre-migration database backup created: {backup_path}\n"
+        )
+        return backup_path
+
+    def _v1_schema_statements(self):
+        """Return DDL statements for schema version 1."""
+        return (
+            """CREATE TABLE IF NOT EXISTS notebooks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT,
+                created_at TIMESTAMP NOT NULL,
+                status TEXT DEFAULT 'active'
+            );""",
+            """CREATE TABLE IF NOT EXISTS entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                notebook_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT,
+                created_at TIMESTAMP NOT NULL,
+                author TEXT,
+                FOREIGN KEY (notebook_id) REFERENCES notebooks (id),
+                UNIQUE(notebook_id, title)
+            );""",
+            """CREATE TABLE IF NOT EXISTS notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_id INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_at TIMESTAMP NOT NULL,
+                author TEXT,
+                FOREIGN KEY (entry_id) REFERENCES entries (id)
+            );""",
+            """CREATE TABLE IF NOT EXISTS tags (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT
+            );""",
+            """CREATE TABLE IF NOT EXISTS attachments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_name TEXT NOT NULL,
+                stored_name TEXT NOT NULL,
+                entry_id INTEGER,
+                note_id INTEGER,
+                created_at TIMESTAMP NOT NULL,
+                FOREIGN KEY (entry_id) REFERENCES entries (id),
+                FOREIGN KEY (note_id) REFERENCES notes (id),
+                CHECK ((entry_id IS NOT NULL) != (note_id IS NOT NULL))
+            );""",
+            """CREATE TABLE IF NOT EXISTS entry_tags (
+                entry_id INTEGER NOT NULL,
+                tag_id INTEGER NOT NULL,
+                FOREIGN KEY (entry_id) REFERENCES entries (id),
+                FOREIGN KEY (tag_id) REFERENCES tags (id),
+                PRIMARY KEY (entry_id, tag_id)
+            );""",
+            """CREATE TABLE IF NOT EXISTS note_tags (
+                note_id INTEGER NOT NULL,
+                tag_id INTEGER NOT NULL,
+                FOREIGN KEY (note_id) REFERENCES notes (id),
+                FOREIGN KEY (tag_id) REFERENCES tags (id),
+                PRIMARY KEY (note_id, tag_id)
+            );""",
+            "CREATE INDEX IF NOT EXISTS idx_entries_notebook_id "
+            "ON entries(notebook_id)",
+            "CREATE INDEX IF NOT EXISTS idx_notes_entry_id "
+            "ON notes(entry_id)",
+            "CREATE INDEX IF NOT EXISTS idx_attachments_entry_id "
+            "ON attachments(entry_id)",
+            "CREATE INDEX IF NOT EXISTS idx_attachments_note_id "
+            "ON attachments(note_id)",
+            "CREATE INDEX IF NOT EXISTS idx_entry_tags_tag_id "
+            "ON entry_tags(tag_id)",
+            "CREATE INDEX IF NOT EXISTS idx_note_tags_tag_id "
+            "ON note_tags(tag_id)",
+        )
+
+    def _migrate_v0_to_v1(self, conn):
+        """Migrate a legacy v0 schema to v1 with enforced FKs and author."""
+        existing = set(self._list_user_tables(conn))
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("BEGIN")
+            cur = conn.cursor()
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS notebooks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    description TEXT,
+                    created_at TIMESTAMP NOT NULL,
+                    status TEXT DEFAULT 'active'
+                );"""
+            )
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS tags (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    description TEXT
+                );"""
+            )
+
+            if 'entries' in existing:
+                cols = {
+                    r[1]
+                    for r in cur.execute(
+                        "PRAGMA table_info(entries)"
+                    ).fetchall()
+                }
+                author_expr = "author" if 'author' in cols else "NULL"
+                cur.execute(
+                    """CREATE TABLE entries_v1 (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        notebook_id INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        content TEXT,
+                        created_at TIMESTAMP NOT NULL,
+                        author TEXT,
+                        FOREIGN KEY (notebook_id) REFERENCES notebooks (id),
+                        UNIQUE(notebook_id, title)
+                    );"""
+                )
+                cur.execute(
+                    "INSERT INTO entries_v1"
+                    "(id, notebook_id, title, content, created_at, author) "
+                    "SELECT id, notebook_id, title, content, created_at, "
+                    f"{author_expr} FROM entries"
+                )
+                cur.execute("DROP TABLE entries")
+                cur.execute("ALTER TABLE entries_v1 RENAME TO entries")
+            else:
+                cur.execute(self._v1_schema_statements()[1])
+
+            if 'notes' in existing:
+                cols = {
+                    r[1]
+                    for r in cur.execute("PRAGMA table_info(notes)").fetchall()
+                }
+                author_expr = "author" if 'author' in cols else "NULL"
+                cur.execute(
+                    """CREATE TABLE notes_v1 (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        entry_id INTEGER NOT NULL,
+                        content TEXT NOT NULL,
+                        created_at TIMESTAMP NOT NULL,
+                        author TEXT,
+                        FOREIGN KEY (entry_id) REFERENCES entries (id)
+                    );"""
+                )
+                cur.execute(
+                    "INSERT INTO notes_v1"
+                    "(id, entry_id, content, created_at, author) "
+                    "SELECT id, entry_id, content, created_at, "
+                    f"{author_expr} FROM notes"
+                )
+                cur.execute("DROP TABLE notes")
+                cur.execute("ALTER TABLE notes_v1 RENAME TO notes")
+            else:
+                cur.execute(self._v1_schema_statements()[2])
+
+            if 'attachments' in existing:
+                cur.execute(
+                    """CREATE TABLE attachments_v1 (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        original_name TEXT NOT NULL,
+                        stored_name TEXT NOT NULL,
+                        entry_id INTEGER,
+                        note_id INTEGER,
+                        created_at TIMESTAMP NOT NULL,
+                        FOREIGN KEY (entry_id) REFERENCES entries (id),
+                        FOREIGN KEY (note_id) REFERENCES notes (id),
+                        CHECK ((entry_id IS NOT NULL) != (note_id IS NOT NULL))
+                    );"""
+                )
+                cur.execute(
+                    "INSERT INTO attachments_v1"
+                    "(id, original_name, stored_name, entry_id, note_id, "
+                    "created_at) "
+                    "SELECT id, original_name, stored_name, entry_id, "
+                    "note_id, created_at FROM attachments"
+                )
+                cur.execute("DROP TABLE attachments")
+                cur.execute("ALTER TABLE attachments_v1 RENAME TO attachments")
+            else:
+                cur.execute(self._v1_schema_statements()[4])
+
+            if 'entry_tags' in existing:
+                cur.execute(
+                    """CREATE TABLE entry_tags_v1 (
+                        entry_id INTEGER NOT NULL,
+                        tag_id INTEGER NOT NULL,
+                        FOREIGN KEY (entry_id) REFERENCES entries (id),
+                        FOREIGN KEY (tag_id) REFERENCES tags (id),
+                        PRIMARY KEY (entry_id, tag_id)
+                    );"""
+                )
+                cur.execute(
+                    "INSERT INTO entry_tags_v1(entry_id, tag_id) "
+                    "SELECT entry_id, tag_id FROM entry_tags"
+                )
+                cur.execute("DROP TABLE entry_tags")
+                cur.execute("ALTER TABLE entry_tags_v1 RENAME TO entry_tags")
+            else:
+                cur.execute(self._v1_schema_statements()[5])
+
+            if 'note_tags' in existing:
+                cur.execute(
+                    """CREATE TABLE note_tags_v1 (
+                        note_id INTEGER NOT NULL,
+                        tag_id INTEGER NOT NULL,
+                        FOREIGN KEY (note_id) REFERENCES notes (id),
+                        FOREIGN KEY (tag_id) REFERENCES tags (id),
+                        PRIMARY KEY (note_id, tag_id)
+                    );"""
+                )
+                cur.execute(
+                    "INSERT INTO note_tags_v1(note_id, tag_id) "
+                    "SELECT note_id, tag_id FROM note_tags"
+                )
+                cur.execute("DROP TABLE note_tags")
+                cur.execute("ALTER TABLE note_tags_v1 RENAME TO note_tags")
+            else:
+                cur.execute(self._v1_schema_statements()[6])
+
+            for stmt in self._v1_schema_statements()[7:]:
+                cur.execute(stmt)
+
+            fk_errors = cur.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_errors:
+                raise sqlite3.IntegrityError(
+                    f"Post-migration foreign key check failed: {fk_errors}"
+                )
+            cur.execute("PRAGMA user_version = 1")
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+    def _v2_schema_statements(self):
+        """Return DDL statements for schema version 2."""
+        return (
+            """CREATE TABLE IF NOT EXISTS notebooks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT,
+                created_at TIMESTAMP NOT NULL,
+                status TEXT DEFAULT 'active'
+            );""",
+            """CREATE TABLE IF NOT EXISTS entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                notebook_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT,
+                created_at TIMESTAMP NOT NULL,
+                author TEXT,
+                FOREIGN KEY (notebook_id) REFERENCES notebooks (id),
+                UNIQUE(notebook_id, title)
+            );""",
+            """CREATE TABLE IF NOT EXISTS notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_id INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_at TIMESTAMP NOT NULL,
+                author TEXT,
+                supersedes_note_id INTEGER,
+                FOREIGN KEY (entry_id) REFERENCES entries (id),
+                FOREIGN KEY (supersedes_note_id) REFERENCES notes (id)
+            );""",
+            """CREATE TABLE IF NOT EXISTS tags (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT
+            );""",
+            """CREATE TABLE IF NOT EXISTS attachments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_name TEXT NOT NULL,
+                stored_name TEXT NOT NULL,
+                entry_id INTEGER,
+                note_id INTEGER,
+                created_at TIMESTAMP NOT NULL,
+                sha256 TEXT,
+                FOREIGN KEY (entry_id) REFERENCES entries (id),
+                FOREIGN KEY (note_id) REFERENCES notes (id),
+                CHECK ((entry_id IS NOT NULL) != (note_id IS NOT NULL))
+            );""",
+            """CREATE TABLE IF NOT EXISTS entry_tags (
+                entry_id INTEGER NOT NULL,
+                tag_id INTEGER NOT NULL,
+                FOREIGN KEY (entry_id) REFERENCES entries (id),
+                FOREIGN KEY (tag_id) REFERENCES tags (id),
+                PRIMARY KEY (entry_id, tag_id)
+            );""",
+            """CREATE TABLE IF NOT EXISTS note_tags (
+                note_id INTEGER NOT NULL,
+                tag_id INTEGER NOT NULL,
+                FOREIGN KEY (note_id) REFERENCES notes (id),
+                FOREIGN KEY (tag_id) REFERENCES tags (id),
+                PRIMARY KEY (note_id, tag_id)
+            );""",
+            """CREATE TABLE IF NOT EXISTS entry_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_entry_id INTEGER NOT NULL,
+                target_entry_id INTEGER NOT NULL,
+                link_type TEXT NOT NULL DEFAULT 'related',
+                created_at TIMESTAMP NOT NULL,
+                FOREIGN KEY (source_entry_id) REFERENCES entries (id),
+                FOREIGN KEY (target_entry_id) REFERENCES entries (id),
+                CHECK (source_entry_id != target_entry_id),
+                UNIQUE(source_entry_id, target_entry_id, link_type)
+            );""",
+            "CREATE INDEX IF NOT EXISTS idx_entries_notebook_id "
+            "ON entries(notebook_id)",
+            "CREATE INDEX IF NOT EXISTS idx_notes_entry_id "
+            "ON notes(entry_id)",
+            "CREATE INDEX IF NOT EXISTS idx_notes_supersedes_note_id "
+            "ON notes(supersedes_note_id)",
+            "CREATE INDEX IF NOT EXISTS idx_attachments_entry_id "
+            "ON attachments(entry_id)",
+            "CREATE INDEX IF NOT EXISTS idx_attachments_note_id "
+            "ON attachments(note_id)",
+            "CREATE INDEX IF NOT EXISTS idx_entry_tags_tag_id "
+            "ON entry_tags(tag_id)",
+            "CREATE INDEX IF NOT EXISTS idx_note_tags_tag_id "
+            "ON note_tags(tag_id)",
+            "CREATE INDEX IF NOT EXISTS idx_entry_links_source_entry_id "
+            "ON entry_links(source_entry_id)",
+            "CREATE INDEX IF NOT EXISTS idx_entry_links_target_entry_id "
+            "ON entry_links(target_entry_id)",
+        )
+
+    def _migrate_v1_to_v2(self, conn):
+        """Migrate schema v1 to v2 (sha256, supersedes_note_id, links)."""
+        if conn.in_transaction:
+            conn.commit()
+        try:
+            conn.execute("BEGIN")
+            cur = conn.cursor()
+
+            att_cols = {
+                r[1]
+                for r in cur.execute(
+                    "PRAGMA table_info(attachments)"
+                ).fetchall()
+            }
+            if 'sha256' not in att_cols:
+                cur.execute("ALTER TABLE attachments ADD COLUMN sha256 TEXT")
+
+            note_cols = {
+                r[1]
+                for r in cur.execute("PRAGMA table_info(notes)").fetchall()
+            }
+            if 'supersedes_note_id' not in note_cols:
+                cur.execute(
+                    "ALTER TABLE notes ADD COLUMN "
+                    "supersedes_note_id INTEGER REFERENCES notes (id)"
+                )
+
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS entry_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_entry_id INTEGER NOT NULL,
+                    target_entry_id INTEGER NOT NULL,
+                    link_type TEXT NOT NULL DEFAULT 'related',
+                    created_at TIMESTAMP NOT NULL,
+                    FOREIGN KEY (source_entry_id) REFERENCES entries (id),
+                    FOREIGN KEY (target_entry_id) REFERENCES entries (id),
+                    CHECK (source_entry_id != target_entry_id),
+                    UNIQUE(source_entry_id, target_entry_id, link_type)
+                );"""
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notes_supersedes_note_id "
+                "ON notes(supersedes_note_id)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS "
+                "idx_entry_links_source_entry_id "
+                "ON entry_links(source_entry_id)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS "
+                "idx_entry_links_target_entry_id "
+                "ON entry_links(target_entry_id)"
+            )
+
+            fk_errors = cur.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_errors:
+                raise sqlite3.IntegrityError(
+                    f"Post-migration foreign key check failed: {fk_errors}"
+                )
+            cur.execute("PRAGMA user_version = 2")
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+
+    def _run_migrations(self, conn):
+        """Run any pending schema migrations in version order."""
+        current_version = self._get_user_version(conn)
+        for target_ver, method_name in self._MIGRATIONS:
+            if current_version < target_ver:
+                getattr(self, method_name)(conn)
+                current_version = self._get_user_version(conn)
+
+    def create_database(self):
+        """Create or migrate database tables to SCHEMA_VERSION."""
+        conn = self.connect()
+        if conn is None:
             sys.stderr.write("Error: Cannot create database connection.\n")
+            return False
+
+        current_version = self._get_user_version(conn)
+        if current_version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Database schema version {current_version} is newer than "
+                f"supported version {SCHEMA_VERSION}; upgrade ProjEB"
+            )
+
+        existing_tables = self._list_user_tables(conn)
+        if current_version < SCHEMA_VERSION and existing_tables:
+            if current_version == 0:
+                self._check_legacy_fk_integrity(conn)
+            self._create_pre_migration_backup(
+                conn, current_version, SCHEMA_VERSION
+            )
+            self._run_migrations(conn)
+            return True
+
+        try:
+            c = conn.cursor()
+            for stmt in self._v2_schema_statements():
+                c.execute(stmt)
+            if current_version < SCHEMA_VERSION:
+                c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.commit()
+            return True
+        except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
+            sys.stderr.write(f"Error creating database tables: {e}\n")
             return False
 
     def create_notebook(self, name, description=""):
         """Create a new notebook."""
+        if not _is_nonempty_str(name):
+            sys.stderr.write(
+                "Error creating notebook: Notebook name cannot be empty\n"
+            )
+            return None
+        normalized_name = name.strip()
         sql = """INSERT INTO notebooks(name, description, created_at)
                  VALUES(?, ?, ?)"""
         conn = self.connect()
@@ -374,30 +1168,39 @@ class Database:
             return None
         try:
             cur = conn.cursor()
-            cur.execute(sql, (name, description, _now()))
+            cur.execute(
+                "SELECT id FROM notebooks WHERE name = ? OR TRIM(name) = ?",
+                (normalized_name, normalized_name),
+            )
+            if cur.fetchone() is not None:
+                sys.stderr.write(
+                    f"Error creating notebook: Notebook '{normalized_name}' "
+                    "already exists\n"
+                )
+                return None
+            cur.execute(sql, (normalized_name, description, _now()))
             notebook_id = cur.lastrowid
             conn.commit()
             return notebook_id
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error creating notebook: {e}")
+            sys.stderr.write(f"Error creating notebook: {e}\n")
             return None
 
     def get_notebooks(self):
-        """Get all notebooks."""
+        """Get all notebooks.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         sql = """SELECT id, name, description, created_at, status 
                  FROM notebooks ORDER BY created_at DESC"""
         conn = self.connect()
         if conn is None:
-            return []
-        try:
-            cur = conn.cursor()
-            cur.execute(sql)
-            return cur.fetchall()
-        except sqlite3.Error as e:
-            print(f"Error getting notebooks: {e}")
-            return []
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql)
+        return cur.fetchall()
 
     def _store_attachment(self, cur, entry_id, note_id, file_path):
         """Copy an attachment into storage and insert its metadata row."""
@@ -428,25 +1231,40 @@ class Database:
 
         try:
             shutil.copy2(str(src), str(dest))
+            digest = _compute_sha256(dest)
         except OSError:
             _safe_unlink(dest)
             raise
 
         sql = """INSERT INTO attachments(original_name, stored_name, entry_id,
-                 note_id, created_at) VALUES(?, ?, ?, ?, ?)"""
+                 note_id, created_at, sha256) VALUES(?, ?, ?, ?, ?, ?)"""
         try:
             cur.execute(
-                sql, (src.name, stored_name, entry_id, note_id, _now())
+                sql, (src.name, stored_name, entry_id, note_id, _now(), digest)
             )
         except sqlite3.Error:
             _safe_unlink(dest)
             raise
         return dest
 
-    def create_entry(self, notebook_id, title, content="", attachments=None):
+    def create_entry(
+        self, notebook_id, title, content="", attachments=None, author=None
+    ):
         """Create a new entry in an active notebook."""
-        sql = """INSERT INTO entries(notebook_id, title, content, created_at)
-                 VALUES(?, ?, ?, ?)"""
+        if not _is_nonempty_str(title):
+            sys.stderr.write(
+                "Error creating entry: Entry title cannot be empty\n"
+            )
+            return None
+        try:
+            normalized_author = _normalize_author(author)
+        except ValueError as e:
+            sys.stderr.write(f"Error creating entry: {e}\n")
+            return None
+        normalized_title = title.strip()
+        sql = """INSERT INTO entries(
+                     notebook_id, title, content, created_at, author
+                 ) VALUES(?, ?, ?, ?, ?)"""
         conn = self.connect()
         if conn is None:
             return None
@@ -471,7 +1289,16 @@ class Database:
                 )
                 return None
 
-            cur.execute(sql, (notebook_id, title, content, _now()))
+            cur.execute(
+                sql,
+                (
+                    notebook_id,
+                    normalized_title,
+                    content,
+                    _now(),
+                    normalized_author,
+                ),
+            )
             entry_id = cur.lastrowid
 
             if attachments:
@@ -510,10 +1337,28 @@ class Database:
             sys.stderr.write(f"Error adding attachment: {e}\n")
             return None
 
-    def create_note(self, entry_id, content, attachments=None):
+    def create_note(
+        self,
+        entry_id,
+        content,
+        attachments=None,
+        author=None,
+        supersedes_note_id=None,
+    ):
         """Create a new note for an entry in an active notebook."""
-        sql = """INSERT INTO notes(entry_id, content, created_at)
-                 VALUES(?, ?, ?)"""
+        try:
+            normalized_author = _normalize_author(author)
+        except ValueError as e:
+            sys.stderr.write(f"Error creating note: {e}\n")
+            return None
+        if supersedes_note_id is not None and not _is_int(supersedes_note_id):
+            sys.stderr.write(
+                "Error creating note: supersedes_note_id must be an integer\n"
+            )
+            return None
+        sql = """INSERT INTO notes(
+                     entry_id, content, created_at, author, supersedes_note_id
+                 ) VALUES(?, ?, ?, ?, ?)"""
         conn = self.connect()
         if conn is None:
             return None
@@ -539,7 +1384,36 @@ class Database:
                 )
                 return None
 
-            cur.execute(sql, (entry_id, content, _now()))
+            if supersedes_note_id is not None:
+                cur.execute(
+                    "SELECT entry_id FROM notes WHERE id = ?",
+                    (supersedes_note_id,),
+                )
+                sup_row = cur.fetchone()
+                if sup_row is None:
+                    sys.stderr.write(
+                        f"Error creating note: Superseded note ID "
+                        f"{supersedes_note_id} not found\n"
+                    )
+                    return None
+                if sup_row[0] != entry_id:
+                    sys.stderr.write(
+                        f"Error creating note: Superseded note ID "
+                        f"{supersedes_note_id} belongs to entry {sup_row[0]}, "
+                        f"not {entry_id}\n"
+                    )
+                    return None
+
+            cur.execute(
+                sql,
+                (
+                    entry_id,
+                    content,
+                    _now(),
+                    normalized_author,
+                    supersedes_note_id,
+                ),
+            )
             note_id = cur.lastrowid
 
             if attachments:
@@ -594,7 +1468,7 @@ class Database:
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error creating tag: {e}")
+            sys.stderr.write(f"Error creating tag: {e}\n")
             return None
 
     def _add_link(self, table, owner_col, owner_table, owner_id, tag_id):
@@ -623,7 +1497,7 @@ class Database:
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error adding tag link: {e}")
+            sys.stderr.write(f"Error adding tag link: {e}\n")
             return False
 
     def add_tag_to_entry(self, entry_id, tag_id):
@@ -667,20 +1541,19 @@ class Database:
         return self._remove_link("note_tags", "note_id", note_id, tag_id)
 
     def get_tags(self):
-        """Get all tags."""
+        """Get all tags.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         sql = """SELECT id, name, description 
                  FROM tags 
                  ORDER BY name"""
         conn = self.connect()
         if conn is None:
-            return []
-        try:
-            cur = conn.cursor()
-            cur.execute(sql)
-            return cur.fetchall()
-        except sqlite3.Error as e:
-            print(f"Error getting tags: {e}")
-            return []
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql)
+        return cur.fetchall()
 
     def get_entry_tags(self, entry_id):
         """Get all tags for an entry."""
@@ -697,7 +1570,7 @@ class Database:
             cur.execute(sql, (entry_id,))
             return cur.fetchall()
         except sqlite3.Error as e:
-            print(f"Error getting entry tags: {e}")
+            sys.stderr.write(f"Error getting entry tags: {e}\n")
             return []
 
     def get_note_tags(self, note_id):
@@ -715,36 +1588,8 @@ class Database:
             cur.execute(sql, (note_id,))
             return cur.fetchall()
         except sqlite3.Error as e:
-            print(f"Error getting note tags: {e}")
+            sys.stderr.write(f"Error getting note tags: {e}\n")
             return []
-
-    def search_by_tag(self, tag_id):
-        """Search entries and notes by tag."""
-        sql_entries = """SELECT DISTINCT e.* 
-                        FROM entries e
-                        JOIN entry_tags et ON e.id = et.entry_id
-                        WHERE et.tag_id = ?"""
-        sql_notes = """SELECT DISTINCT n.* 
-                      FROM notes n
-                      JOIN note_tags nt ON n.id = nt.note_id
-                      WHERE nt.tag_id = ?"""
-        conn = self.connect()
-        if conn is None:
-            return {'entries': [], 'notes': []}
-        try:
-            cur = conn.cursor()
-            # Get tagged entries
-            cur.execute(sql_entries, (tag_id,))
-            entries = cur.fetchall()
-            
-            # Get tagged notes
-            cur.execute(sql_notes, (tag_id,))
-            notes = cur.fetchall()
-            
-            return {'entries': entries, 'notes': notes}
-        except sqlite3.Error as e:
-            print(f"Error searching by tag: {e}")
-            return {'entries': [], 'notes': []}
 
     def get_entries(self, notebook_id=None, tag_id=None):
         """Get entries with optional filters.
@@ -780,30 +1625,31 @@ class Database:
         return cur.fetchall()
 
     def get_notes(self, entry_id):
-        """Get all notes for an entry."""
+        """Get all notes for an entry.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         sql = """SELECT * FROM notes
                  WHERE entry_id = ?
                  ORDER BY created_at DESC"""
         conn = self.connect()
         if conn is None:
-            return []
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (entry_id,))
-            return cur.fetchall()
-        except sqlite3.Error as e:
-            print(f"Error getting notes: {e}")
-            return []
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql, (entry_id,))
+        return cur.fetchall()
 
     def search(self, query, tag_id=None):
         """Search entries and notes by content with optional tag filter.
 
         Raises sqlite3.Error on connection or query failure.
         """
-        pattern = f"%{query}%"
+        if not isinstance(query, str):
+            raise ValueError("Search query must be a string")
+        pattern = f"%{_escape_like(query)}%"
         if tag_id is not None:
             sql = """SELECT id, notebook_id, title, content, created_at,
-                            item_type, entry_id
+                            item_type, entry_id, author
                      FROM (
                          SELECT DISTINCT e.id AS id,
                                 e.notebook_id AS notebook_id,
@@ -811,10 +1657,14 @@ class Database:
                                 e.content AS content,
                                 e.created_at AS created_at,
                                 'entry' AS item_type,
-                                e.id AS entry_id
+                                e.id AS entry_id,
+                                e.author AS author
                          FROM entries e
                          JOIN entry_tags et ON e.id = et.entry_id
-                         WHERE (e.title LIKE ? OR e.content LIKE ?)
+                         WHERE (
+                             e.title LIKE ? ESCAPE '\\'
+                             OR e.content LIKE ? ESCAPE '\\'
+                         )
                          AND et.tag_id = ?
                          UNION ALL
                          SELECT DISTINCT n.id AS id,
@@ -823,18 +1673,19 @@ class Database:
                                 n.content AS content,
                                 n.created_at AS created_at,
                                 'note' AS item_type,
-                                n.entry_id AS entry_id
+                                n.entry_id AS entry_id,
+                                n.author AS author
                          FROM notes n
                          JOIN entries e ON n.entry_id = e.id
                          JOIN note_tags nt ON n.id = nt.note_id
-                         WHERE n.content LIKE ?
+                         WHERE n.content LIKE ? ESCAPE '\\'
                          AND nt.tag_id = ?
                      )
                      ORDER BY created_at DESC, item_type ASC, id DESC"""
             params = (pattern, pattern, tag_id, pattern, tag_id)
         else:
             sql = """SELECT id, notebook_id, title, content, created_at,
-                            item_type, entry_id
+                            item_type, entry_id, author
                      FROM (
                          SELECT e.id AS id,
                                 e.notebook_id AS notebook_id,
@@ -842,9 +1693,11 @@ class Database:
                                 e.content AS content,
                                 e.created_at AS created_at,
                                 'entry' AS item_type,
-                                e.id AS entry_id
+                                e.id AS entry_id,
+                                e.author AS author
                          FROM entries e
-                         WHERE e.title LIKE ? OR e.content LIKE ?
+                         WHERE e.title LIKE ? ESCAPE '\\'
+                         OR e.content LIKE ? ESCAPE '\\'
                          UNION ALL
                          SELECT n.id AS id,
                                 e.notebook_id AS notebook_id,
@@ -852,10 +1705,11 @@ class Database:
                                 n.content AS content,
                                 n.created_at AS created_at,
                                 'note' AS item_type,
-                                n.entry_id AS entry_id
+                                n.entry_id AS entry_id,
+                                n.author AS author
                          FROM notes n
                          JOIN entries e ON n.entry_id = e.id
-                         WHERE n.content LIKE ?
+                         WHERE n.content LIKE ? ESCAPE '\\'
                      )
                      ORDER BY created_at DESC, item_type ASC, id DESC"""
             params = (pattern, pattern, pattern)
@@ -902,8 +1756,10 @@ class Database:
             cur.execute(self._TAG_BY_NAME_SQL.format(cols="id"),
                         (normalized_new_name,) * 3)
             if cur.fetchone():
-                print(f"Error merging tags: tag '{normalized_new_name}' "
-                      "already exists")
+                sys.stderr.write(
+                    f"Error merging tags: tag '{normalized_new_name}' "
+                    "already exists\n"
+                )
                 return None
 
             # Preserve source descriptions on the new tag
@@ -950,7 +1806,7 @@ class Database:
         except sqlite3.Error as e:
             if conn.in_transaction:
                 conn.rollback()
-            print(f"Error merging tags: {e}")
+            sys.stderr.write(f"Error merging tags: {e}\n")
             return None
 
     def update_notebook_status(self, notebook_id, status):
@@ -1055,87 +1911,94 @@ class Database:
             return False
 
     def get_notebook_by_name(self, name):
-        """Get notebook by name."""
+        """Get notebook by name (exact match preferred over trimmed).
+
+        Raises sqlite3.Error on connection or query failure.
+        """
+        if not _is_nonempty_str(name):
+            return None
+        normalized = name.strip()
         sql = """SELECT * FROM notebooks
-                 WHERE name = ?"""
+                 WHERE name = ? OR TRIM(name) = ?
+                 ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, id ASC"""
         conn = self.connect()
         if conn is None:
-            return None
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (name,))
-            return cur.fetchone()
-        except sqlite3.Error as e:
-            print(f"Error getting notebook: {e}")
-            return None
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql, (normalized, normalized, normalized))
+        return cur.fetchone()
 
     def get_notebook_by_id(self, notebook_id):
-        """Get notebook by ID."""
+        """Get notebook by ID.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         if notebook_id is None:
             return None
-        sql = """SELECT * FROM notebooks
-                 WHERE id = ?"""
         conn = self.connect()
         if conn is None:
-            return None
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (notebook_id,))
-            return cur.fetchone()
-        except sqlite3.Error as e:
-            sys.stderr.write(f"Error getting notebook: {e}\n")
-            return None
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM notebooks WHERE id = ?", (notebook_id,))
+        return cur.fetchone()
 
     def get_note_by_id(self, note_id):
-        """Get note by ID."""
+        """Get note by ID.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
         if note_id is None:
             return None
-        sql = """SELECT * FROM notes
-                 WHERE id = ?"""
         conn = self.connect()
         if conn is None:
-            return None
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (note_id,))
-            return cur.fetchone()
-        except sqlite3.Error as e:
-            sys.stderr.write(f"Error getting note: {e}\n")
-            return None
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM notes WHERE id = ?", (note_id,))
+        return cur.fetchone()
 
     def get_entry_by_title(self, notebook_id, title):
-        """Get entry by title within a notebook."""
+        """Get entry by title within a notebook.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
+        if notebook_id is None or not _is_nonempty_str(title):
+            return None
+        normalized = title.strip()
         sql = """SELECT * FROM entries
-                 WHERE notebook_id = ? AND title = ?"""
+                 WHERE notebook_id = ?
+                 AND (title = ? OR TRIM(title) = ?)
+                 ORDER BY CASE WHEN title = ? THEN 0 ELSE 1 END, id ASC"""
         conn = self.connect()
         if conn is None:
-            return None
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (notebook_id, title))
-            return cur.fetchone()
-        except sqlite3.Error as e:
-            print(f"Error getting entry: {e}")
-            return None
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(
+            sql, (notebook_id, normalized, normalized, normalized)
+        )
+        return cur.fetchone()
 
     def get_entry_by_id(self, entry_id):
-        """Get entry by ID."""
-        sql = """SELECT * FROM entries
-                 WHERE id = ?"""
+        """Get entry by ID.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
+        if entry_id is None:
+            return None
         conn = self.connect()
         if conn is None:
-            return None
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, (entry_id,))
-            return cur.fetchone()
-        except sqlite3.Error as e:
-            sys.stderr.write(f"Error getting entry: {e}\n")
-            return None
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM entries WHERE id = ?", (entry_id,))
+        return cur.fetchone()
 
     def get_attachments(self, entry_id=None, note_id=None):
-        """Get attachments for an entry or note."""
-        if entry_id:
+        """Get attachments for an entry or note.
+
+        Raises ValueError if target is missing/ambiguous, or sqlite3.Error.
+        """
+        if (entry_id is None) == (note_id is None):
+            raise ValueError("Specify exactly one of entry_id or note_id")
+        if entry_id is not None:
             sql = """SELECT * FROM attachments
                      WHERE entry_id = ?
                      ORDER BY created_at DESC"""
@@ -1145,17 +2008,63 @@ class Database:
                      WHERE note_id = ?
                      ORDER BY created_at DESC"""
             params = (note_id,)
-            
+
         conn = self.connect()
         if conn is None:
-            return []
-        try:
-            cur = conn.cursor()
-            cur.execute(sql, params)
-            return cur.fetchall()
-        except sqlite3.Error as e:
-            print(f"Error getting attachments: {e}")
-            return []
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+    def get_attachment_by_id(self, attachment_id):
+        """Get a single attachment row by ID, or None if not found.
+
+        Raises sqlite3.Error on connection or query failure.
+        """
+        if not _is_int(attachment_id):
+            return None
+        conn = self.connect()
+        if conn is None:
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT * FROM attachments WHERE id = ?",
+            (attachment_id,),
+        )
+        return cur.fetchone()
+
+    def get_attachment_counts(self, entry_ids=None, note_ids=None):
+        """Return {owner_id: count} for the given entry_ids or note_ids.
+
+        Raises ValueError if target is missing/ambiguous, or sqlite3.Error.
+        """
+        if (entry_ids is None) == (note_ids is None):
+            raise ValueError("Specify exactly one of entry_ids or note_ids")
+        if entry_ids is not None:
+            col = 'entry_id'
+            ids = list(dict.fromkeys(entry_ids))
+        else:
+            col = 'note_id'
+            ids = list(dict.fromkeys(note_ids))
+        if not ids:
+            return {}
+        conn = self.connect()
+        if conn is None:
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        counts = {}
+        chunk_size = 500
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start:start + chunk_size]
+            placeholders = ', '.join('?' for _ in chunk)
+            sql = (
+                f"SELECT {col}, COUNT(*) FROM attachments "
+                f"WHERE {col} IN ({placeholders}) GROUP BY {col}"
+            )
+            cur.execute(sql, tuple(chunk))
+            for owner_id, count in cur.fetchall():
+                counts[owner_id] = count
+        return counts
 
     def get_tag_by_name(self, name):
         """Get tag by name."""
@@ -1173,7 +2082,7 @@ class Database:
             cur.execute(sql, (normalized_name,) * 3)
             return cur.fetchone()
         except sqlite3.Error as e:
-            print(f"Error getting tag: {e}")
+            sys.stderr.write(f"Error getting tag: {e}\n")
             return None
 
     def get_tag_by_id(self, tag_id):
@@ -1190,8 +2099,301 @@ class Database:
             cur.execute(sql, (tag_id,))
             return cur.fetchone()
         except sqlite3.Error as e:
-            print(f"Error getting tag: {e}")
+            sys.stderr.write(f"Error getting tag: {e}\n")
             return None
+
+    def verify_integrity(self, backfill_checksums=False):
+        """Verify SQLite, FK, errata, and attachment file/SHA-256 integrity."""
+        conn = self.connect()
+        if conn is None:
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+
+        ic_rows = cur.execute("PRAGMA integrity_check").fetchall()
+        integrity_ok = ic_rows == [('ok',)]
+        integrity_messages = [r[0] for r in ic_rows]
+
+        fk_rows = cur.execute("PRAGMA foreign_key_check").fetchall()
+        fk_errors = [
+            {
+                'table': r[0],
+                'rowid': r[1],
+                'parent': r[2],
+                'fkid': r[3],
+            }
+            for r in fk_rows
+        ]
+
+        note_rows = cur.execute(
+            "SELECT id, entry_id, supersedes_note_id "
+            "FROM notes ORDER BY id ASC"
+        ).fetchall()
+        note_entry = {r[0]: r[1] for r in note_rows}
+        sup_map = {}
+        errata_errors = []
+        for nid, eid, sup_id in note_rows:
+            if sup_id is None:
+                continue
+            if sup_id == nid:
+                errata_errors.append(
+                    f"Note ID {nid} supersedes itself"
+                )
+            elif sup_id not in note_entry:
+                errata_errors.append(
+                    f"Note ID {nid} supersedes missing note ID {sup_id}"
+                )
+            elif note_entry[sup_id] != eid:
+                errata_errors.append(
+                    f"Note ID {nid} (entry {eid}) supersedes note ID "
+                    f"{sup_id} (entry {note_entry[sup_id]})"
+                )
+            else:
+                sup_map[nid] = sup_id
+
+        reported_cycle_nodes = set()
+        for start_id in sup_map:
+            if start_id in reported_cycle_nodes:
+                continue
+            seen = {start_id}
+            curr = sup_map[start_id]
+            while curr in sup_map:
+                if curr in seen:
+                    errata_errors.append(
+                        f"Cycle detected in supersedes_note_id at note "
+                        f"ID {curr}"
+                    )
+                    reported_cycle_nodes.update(seen)
+                    break
+                seen.add(curr)
+                curr = sup_map[curr]
+
+        att_rows = cur.execute(
+            "SELECT id, original_name, stored_name, sha256 "
+            "FROM attachments ORDER BY id ASC"
+        ).fetchall()
+        referenced_stored_names = set()
+        unsafe_paths = []
+        missing_files = []
+        checksum_mismatches = []
+        missing_checksums = []
+        backfilled_checksums = 0
+
+        for att_id, orig_name, stored_name, recorded_sha in att_rows:
+            if not _is_safe_stored_name(stored_name):
+                unsafe_paths.append({
+                    'id': att_id,
+                    'original_name': orig_name,
+                    'stored_name': stored_name,
+                })
+                continue
+            referenced_stored_names.add(stored_name)
+            if self.attachments_dir is None:
+                missing_files.append({
+                    'id': att_id,
+                    'original_name': orig_name,
+                    'stored_name': stored_name,
+                })
+                continue
+            file_path = self.attachments_dir / stored_name
+            if not file_path.is_file():
+                missing_files.append({
+                    'id': att_id,
+                    'original_name': orig_name,
+                    'stored_name': stored_name,
+                })
+                continue
+
+            actual_sha = _compute_sha256(file_path)
+            if recorded_sha is None:
+                if backfill_checksums:
+                    cur.execute(
+                        "UPDATE attachments SET sha256 = ? "
+                        "WHERE id = ? AND sha256 IS NULL",
+                        (actual_sha, att_id),
+                    )
+                    backfilled_checksums += cur.rowcount
+                else:
+                    missing_checksums.append({
+                        'id': att_id,
+                        'original_name': orig_name,
+                        'stored_name': stored_name,
+                    })
+            elif (
+                not _is_valid_sha256(recorded_sha)
+                or actual_sha != recorded_sha.lower()
+            ):
+                checksum_mismatches.append({
+                    'id': att_id,
+                    'original_name': orig_name,
+                    'stored_name': stored_name,
+                    'expected': recorded_sha,
+                    'actual': actual_sha,
+                })
+
+        if backfilled_checksums > 0:
+            conn.commit()
+
+        orphan_files = []
+        if (
+            self.attachments_dir is not None
+            and self.attachments_dir.is_dir()
+        ):
+            for item in sorted(
+                self.attachments_dir.iterdir(), key=lambda p: p.name
+            ):
+                if item.is_file() and item.name not in referenced_stored_names:
+                    orphan_files.append(item.name)
+
+        ok = (
+            integrity_ok
+            and not fk_errors
+            and not errata_errors
+            and not unsafe_paths
+            and not missing_files
+            and not orphan_files
+            and not checksum_mismatches
+            and not missing_checksums
+        )
+        return {
+            'ok': ok,
+            'integrity_check': integrity_messages,
+            'foreign_key_errors': fk_errors,
+            'errata_errors': errata_errors,
+            'unsafe_paths': unsafe_paths,
+            'missing_files': missing_files,
+            'orphan_files': orphan_files,
+            'checksum_mismatches': checksum_mismatches,
+            'missing_checksums': missing_checksums,
+            'backfilled_checksums': backfilled_checksums,
+            'attachments_checked': len(att_rows),
+        }
+
+    def create_entry_link(
+        self, source_entry_id, target_entry_id, link_type='related'
+    ):
+        """Create an idempotent provenance link between two entries."""
+        if not _is_int(source_entry_id) or not _is_int(target_entry_id):
+            sys.stderr.write(
+                "Error linking entries: Entry IDs must be integers\n"
+            )
+            return None
+        if source_entry_id == target_entry_id:
+            sys.stderr.write(
+                "Error linking entries: Cannot link an entry to itself\n"
+            )
+            return None
+        try:
+            normalized_type = _normalize_link_type(link_type)
+        except ValueError as e:
+            sys.stderr.write(f"Error linking entries: {e}\n")
+            return None
+
+        conn = self.connect()
+        if conn is None:
+            return None
+        try:
+            cur = conn.cursor()
+            for eid in (source_entry_id, target_entry_id):
+                cur.execute(
+                    "SELECT id FROM entries WHERE id = ?", (eid,)
+                )
+                if cur.fetchone() is None:
+                    sys.stderr.write(
+                        f"Error linking entries: Entry ID {eid} not found\n"
+                    )
+                    return None
+
+            cur.execute(
+                "SELECT id FROM entry_links WHERE source_entry_id = ? "
+                "AND target_entry_id = ? AND link_type = ?",
+                (source_entry_id, target_entry_id, normalized_type),
+            )
+            existing = cur.fetchone()
+            if existing is not None:
+                return existing[0]
+
+            cur.execute(
+                "INSERT INTO entry_links("
+                "source_entry_id, target_entry_id, link_type, created_at"
+                ") VALUES(?, ?, ?, ?)",
+                (source_entry_id, target_entry_id, normalized_type, _now()),
+            )
+            conn.commit()
+            return cur.lastrowid
+        except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
+            sys.stderr.write(f"Error linking entries: {e}\n")
+            return None
+
+    def delete_entry_link(
+        self, source_entry_id, target_entry_id, link_type=None
+    ):
+        """Delete provenance link(s) between source and target entries."""
+        if not _is_int(source_entry_id) or not _is_int(target_entry_id):
+            sys.stderr.write(
+                "Error unlinking entries: Entry IDs must be integers\n"
+            )
+            return None
+        normalized_type = None
+        if link_type is not None:
+            try:
+                normalized_type = _normalize_link_type(link_type)
+            except ValueError as e:
+                sys.stderr.write(f"Error unlinking entries: {e}\n")
+                return None
+
+        conn = self.connect()
+        if conn is None:
+            return None
+        try:
+            cur = conn.cursor()
+            if normalized_type is not None:
+                cur.execute(
+                    "DELETE FROM entry_links WHERE source_entry_id = ? "
+                    "AND target_entry_id = ? AND link_type = ?",
+                    (source_entry_id, target_entry_id, normalized_type),
+                )
+            else:
+                cur.execute(
+                    "DELETE FROM entry_links WHERE source_entry_id = ? "
+                    "AND target_entry_id = ?",
+                    (source_entry_id, target_entry_id),
+                )
+            conn.commit()
+            return cur.rowcount
+        except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
+            sys.stderr.write(f"Error unlinking entries: {e}\n")
+            return None
+
+    def get_entry_links(self, entry_id):
+        """Return outgoing and incoming provenance links for an entry."""
+        if not _is_int(entry_id):
+            raise ValueError("entry_id must be an integer")
+        conn = self.connect()
+        if conn is None:
+            raise sqlite3.Error("Cannot connect to database")
+        cur = conn.cursor()
+        cur.execute(
+            """SELECT l.id, 'outgoing' AS direction, l.source_entry_id,
+                      l.target_entry_id, l.link_type, l.created_at,
+                      e.title
+               FROM entry_links l
+               JOIN entries e ON l.target_entry_id = e.id
+               WHERE l.source_entry_id = ?
+               UNION ALL
+               SELECT l.id, 'incoming' AS direction, l.source_entry_id,
+                      l.target_entry_id, l.link_type, l.created_at,
+                      e.title
+               FROM entry_links l
+               JOIN entries e ON l.source_entry_id = e.id
+               WHERE l.target_entry_id = ?
+               ORDER BY 1 ASC""",
+            (entry_id, entry_id),
+        )
+        return cur.fetchall()
 
     def get_export_data(self):
         """Return all database tables with deterministic primary-key order."""
@@ -1205,13 +2407,13 @@ class Database:
         )
         notebooks = cur.fetchall()
         cur.execute(
-            "SELECT id, notebook_id, title, content, created_at "
+            "SELECT id, notebook_id, title, content, created_at, author "
             "FROM entries ORDER BY id ASC"
         )
         entries = cur.fetchall()
         cur.execute(
-            "SELECT id, entry_id, content, created_at "
-            "FROM notes ORDER BY id ASC"
+            "SELECT id, entry_id, content, created_at, author, "
+            "supersedes_note_id FROM notes ORDER BY id ASC"
         )
         notes = cur.fetchall()
         cur.execute(
@@ -1230,9 +2432,14 @@ class Database:
         note_tags = cur.fetchall()
         cur.execute(
             "SELECT id, original_name, stored_name, entry_id, note_id, "
-            "created_at FROM attachments ORDER BY id ASC"
+            "created_at, sha256 FROM attachments ORDER BY id ASC"
         )
         attachments = cur.fetchall()
+        cur.execute(
+            "SELECT id, source_entry_id, target_entry_id, link_type, "
+            "created_at FROM entry_links ORDER BY id ASC"
+        )
+        entry_links = cur.fetchall()
         return {
             'notebooks': notebooks,
             'entries': entries,
@@ -1241,6 +2448,7 @@ class Database:
             'entry_tags': entry_tags,
             'note_tags': note_tags,
             'attachments': attachments,
+            'entry_links': entry_links,
         }
 
     def import_records(self, data):
@@ -1257,7 +2465,10 @@ class Database:
                 normalized['notebooks']
             ):
                 cur.execute(
-                    "SELECT id FROM notebooks WHERE name = ?", (name,)
+                    "SELECT id FROM notebooks "
+                    "WHERE name = ? OR TRIM(name) = ? "
+                    "ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, id ASC",
+                    (name, name, name),
                 )
                 existing = cur.fetchone()
                 if existing:
@@ -1272,20 +2483,20 @@ class Database:
 
             entry_map = {}
             skipped_entries = 0
-            for old_id, old_nb_id, title, content, created_at in (
+            for old_id, old_nb_id, title, content, created_at, author in (
                 normalized['entries']
             ):
                 new_nb_id = notebook_map[old_nb_id]
                 cur.execute(
                     "SELECT id FROM entries WHERE notebook_id = ? "
-                    "AND title = ?",
-                    (new_nb_id, title)
+                    "AND (title = ? OR TRIM(title) = ?)",
+                    (new_nb_id, title, title),
                 )
                 if cur.fetchone() is None:
                     cur.execute(
                         "INSERT INTO entries(notebook_id, title, content, "
-                        "created_at) VALUES(?, ?, ?, ?)",
-                        (new_nb_id, title, content, created_at)
+                        "created_at, author) VALUES(?, ?, ?, ?, ?)",
+                        (new_nb_id, title, content, created_at, author)
                     )
                     entry_map[old_id] = cur.lastrowid
                 else:
@@ -1293,19 +2504,31 @@ class Database:
 
             note_map = {}
             skipped_notes = 0
-            for old_id, old_entry_id, content, created_at in (
-                normalized['notes']
-            ):
+            pending_supersedes = []
+            for (
+                old_id, old_entry_id, content, created_at, author, old_sup_id
+            ) in normalized['notes']:
                 new_entry_id = entry_map.get(old_entry_id)
                 if new_entry_id is not None:
                     cur.execute(
-                        "INSERT INTO notes(entry_id, content, created_at) "
-                        "VALUES(?, ?, ?)",
-                        (new_entry_id, content, created_at)
+                        "INSERT INTO notes(entry_id, content, created_at, "
+                        "author, supersedes_note_id) VALUES(?, ?, ?, ?, NULL)",
+                        (new_entry_id, content, created_at, author)
                     )
-                    note_map[old_id] = cur.lastrowid
+                    new_note_id = cur.lastrowid
+                    note_map[old_id] = new_note_id
+                    if old_sup_id is not None:
+                        pending_supersedes.append((new_note_id, old_sup_id))
                 else:
                     skipped_notes += 1
+
+            for new_note_id, old_sup_id in pending_supersedes:
+                new_sup_id = note_map.get(old_sup_id)
+                if new_sup_id is not None:
+                    cur.execute(
+                        "UPDATE notes SET supersedes_note_id = ? WHERE id = ?",
+                        (new_sup_id, new_note_id),
+                    )
 
             tag_map = {}
             sql_get_tag = self._TAG_BY_NAME_SQL.format(cols="id")
@@ -1344,7 +2567,7 @@ class Database:
 
             skipped_attachments = 0
             for (
-                _, orig, stored, old_entry_id, old_note_id, created_at
+                _, orig, stored, old_entry_id, old_note_id, created_at, sha256
             ) in normalized['attachments']:
                 if old_entry_id is not None:
                     new_entry_id = entry_map.get(old_entry_id)
@@ -1360,15 +2583,42 @@ class Database:
                     new_entry_id = None
                 cur.execute(
                     "INSERT INTO attachments(original_name, stored_name, "
-                    "entry_id, note_id, created_at) VALUES(?, ?, ?, ?, ?)",
-                    (orig, stored, new_entry_id, new_note_id, created_at)
+                    "entry_id, note_id, created_at, sha256) "
+                    "VALUES(?, ?, ?, ?, ?, ?)",
+                    (
+                        orig,
+                        stored,
+                        new_entry_id,
+                        new_note_id,
+                        created_at,
+                        sha256,
+                    )
                 )
+
+            skipped_entry_links = 0
+            for (
+                _, old_src, old_tgt, link_type, created_at
+            ) in normalized['entry_links']:
+                new_src = entry_map.get(old_src)
+                new_tgt = entry_map.get(old_tgt)
+                if new_src is None or new_tgt is None:
+                    skipped_entry_links += 1
+                    continue
+                cur.execute(
+                    "INSERT OR IGNORE INTO entry_links("
+                    "source_entry_id, target_entry_id, link_type, created_at"
+                    ") VALUES(?, ?, ?, ?)",
+                    (new_src, new_tgt, link_type, created_at),
+                )
+                if cur.rowcount == 0:
+                    skipped_entry_links += 1
 
             conn.commit()
             return {
                 'skipped_entries': skipped_entries,
                 'skipped_notes': skipped_notes,
                 'skipped_attachments': skipped_attachments,
+                'skipped_entry_links': skipped_entry_links,
             }
         except sqlite3.Error:
             if conn.in_transaction:
