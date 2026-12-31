@@ -1,4 +1,3 @@
-from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -15,18 +14,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from peb import ProjEB
-
-TS_FORMATS = ('%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d %H:%M:%S')
+from database import parse_timestamp
 
 
 def parse_ts(ts):
-    """Parse a stored timestamp; microseconds may be absent."""
-    for fmt in TS_FORMATS:
-        try:
-            return datetime.strptime(ts, fmt)
-        except ValueError:
-            continue
-    raise AssertionError(f"Unexpected timestamp format: {ts!r}")
+    """Parse a stored UTC or legacy ISO-8601 timestamp."""
+    try:
+        return parse_timestamp(ts)
+    except ValueError as exc:
+        raise AssertionError(f"Unexpected timestamp format: {ts!r}") from exc
 
 
 class Args:
@@ -56,6 +52,7 @@ class Args:
         self.overwrite = False
         self.file = None
         self.backup_file = None
+        self.author = None
         for key, value in kwargs.items():
             setattr(self, key, value)
 

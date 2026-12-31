@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -469,7 +470,7 @@ class TestProjEBCLIE2E(ProjEBCLITestCase):
     def test_cli_subprocess_api_json_and_exit_codes(self):
         """Subprocess --api emits JSON; CLI and --api exit 1/2 on errors."""
         ver = self.assert_api_json(self.run_peb('--api', 'version'), 0)
-        self.assertEqual(ver['data']['version'], '0.4.1')
+        self.assertEqual(ver['data']['version'], '0.5.0')
         hlp = self.assert_api_json(self.run_peb('--api', 'help'), 0)
         self.assertIn('usage', hlp['data'])
 
@@ -740,3 +741,160 @@ class TestProjEBCLIE2E(ProjEBCLITestCase):
                     self.assertTrue(backups)
                     cli_args = ['restore', '--backup-file', str(backups[-1])]
                 self.run_peb(*cli_args, env=env, cwd=tmp_dir, expect_rc=0)
+
+    def test_cli_migrations_utc_and_author_attribution(self):
+        """CLI & --api enforce UTC, --author/[user], and v0->v1 migration."""
+        cfg_text = self.config_path.read_text(encoding='utf-8')
+        self.config_path.write_text(
+            cfg_text + '\n[user]\nname = Config Author\n',
+            encoding='utf-8',
+        )
+        self.assert_api_json(self.run_peb('--api', 'init'), 0)
+        self.assert_api_json(
+            self.run_peb('--api', 'create-notebook', '--name', 'Step11NB'),
+            0,
+        )
+        self.assert_api_json(
+            self.run_peb(
+                '--api', 'create-entry', '--notebook', 'Step11NB',
+                '--title', 'EntryA', '--content', 'c', '--author', 'Dr. Ada',
+            ),
+            0,
+        )
+        self.assert_api_json(
+            self.run_peb(
+                '--api', 'create-note', '--notebook', 'Step11NB',
+                '--entry', 'EntryA', '--content', 'note1',
+            ),
+            0,
+        )
+        entries_payload = self.assert_api_json(
+            self.run_peb('--api', 'list-entries', '--notebook', 'Step11NB'),
+            0,
+        )
+        e_row = entries_payload['data'][0]
+        self.assertEqual(e_row['Author'], 'Dr. Ada')
+        self.assertRegex(
+            e_row['Created'],
+            r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$',
+        )
+        notes_payload = self.assert_api_json(
+            self.run_peb(
+                '--api', 'list-notes', '--notebook', 'Step11NB',
+                '--entry', 'EntryA',
+            ),
+            0,
+        )
+        self.assertEqual(notes_payload['data'][0]['Author'], 'Config Author')
+
+        # Invalid --author exits 1 in both --api and plain CLI modes
+        bad_auth = self.run_peb(
+            '--api', 'create-entry', '--notebook', 'Step11NB',
+            '--title', 'BadAuth', '--content', 'c', '--author', '   ',
+        )
+        self.assert_api_json(bad_auth, 1)
+        bad_cli = self.run_peb(
+            'create-entry', '--notebook', 'Step11NB',
+            '--title', 'BadAuthCLI', '--content', 'c', '--author', '   ',
+            expect_rc=1,
+        )
+        self.assertIn('Author name cannot be empty', bad_cli.stdout)
+        self.assertNotIn('Traceback', bad_cli.stderr)
+
+        # Legacy v0 DB auto-migrates via CLI with clean stdout JSON
+        leg_dir = self.base_dir / 'legacy_cli'
+        leg_dir.mkdir()
+        leg_db = leg_dir / 'leg.db'
+        conn = sqlite3.connect(str(leg_db))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE notebooks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    description TEXT,
+                    created_at TIMESTAMP NOT NULL,
+                    status TEXT DEFAULT 'active'
+                );
+                CREATE TABLE entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    notebook_id INTEGER,
+                    title TEXT NOT NULL,
+                    content TEXT,
+                    created_at TIMESTAMP NOT NULL
+                );
+                INSERT INTO notebooks(id, name, description, created_at)
+                VALUES(1, 'LegNB', 'd', '2025-01-01 00:00:00');
+                INSERT INTO entries(
+                    id, notebook_id, title, content, created_at
+                )
+                VALUES(1, 1, 'LegE', 'c', '2025-01-01 00:00:00');
+                PRAGMA user_version = 0;
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        leg_cfg = write_ini(
+            leg_dir / 'leg.ini',
+            db_file=str(leg_db),
+            att_dir=str(leg_dir / 'att'),
+            bak_dir=str(leg_dir / 'bak'),
+            exp_dir=str(leg_dir / 'exp'),
+        )
+        leg_env = os.environ.copy()
+        leg_env['PROJEB_CONFIG'] = str(leg_cfg)
+        mig_proc = self.run_peb('--api', 'list-notebooks', env=leg_env)
+        mig_json = self.assert_api_json(mig_proc, 0)
+        self.assertEqual(mig_json['data'][0]['Name'], 'LegNB')
+        self.assertIn(
+            'Pre-migration database backup created:', mig_proc.stderr
+        )
+
+        # Orphan FK row in v0 DB causes clean exit 1 in CLI & --api
+        orp_db = leg_dir / 'orphan.db'
+        conn = sqlite3.connect(str(orp_db))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE notebooks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    description TEXT,
+                    created_at TIMESTAMP NOT NULL,
+                    status TEXT DEFAULT 'active'
+                );
+                CREATE TABLE entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    notebook_id INTEGER,
+                    title TEXT NOT NULL,
+                    content TEXT,
+                    created_at TIMESTAMP NOT NULL
+                );
+                INSERT INTO entries(
+                    id, notebook_id, title, content, created_at
+                )
+                VALUES(1, 999, 'Orphan', 'c', '2025-01-01 00:00:00');
+                PRAGMA user_version = 0;
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        orp_cfg = write_ini(
+            leg_dir / 'orp.ini',
+            db_file=str(orp_db),
+            att_dir=str(leg_dir / 'att'),
+            bak_dir=str(leg_dir / 'bak'),
+            exp_dir=str(leg_dir / 'exp'),
+        )
+        orp_env = os.environ.copy()
+        orp_env['PROJEB_CONFIG'] = str(orp_cfg)
+        orp_proc = self.run_peb('--api', 'list-notebooks', env=orp_env)
+        orp_json = self.assert_api_json(orp_proc, 1)
+        self.assertIn('Cannot migrate database', orp_json['message'])
+
+        orp_cli = self.run_peb('list-notebooks', env=orp_env, expect_rc=1)
+        self.assertIn('Cannot migrate database', orp_cli.stderr)
+        self.assertNotIn('Traceback', orp_cli.stderr)

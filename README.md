@@ -48,6 +48,7 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 - Lossless JSON export (default timestamped file or custom `--output` path)
 - Atomic JSON import with relationship remapping
 - ZIP backup and restore (database + attachments; default timestamped file or custom `--output` path)
+- Enforced SQLite foreign keys (`PRAGMA foreign_keys = ON`), versioned `PRAGMA user_version` schema migrations with automatic pre-migration backups, UTC ISO-8601 timestamps (`...Z`), and optional author attribution
 - Data integrity protection
 
 ## Installation
@@ -79,6 +80,10 @@ dir = backups
 
 [export]
 dir = exports
+
+# Optional default author for entries and notes:
+# [user]
+# name = Dr. Ada Lovelace
 ```
 
 ## Usage Examples
@@ -124,9 +129,9 @@ python peb.py set-notebook-status --notebook "Archived Work 2024" --status activ
 
 Entries can be added to `active` notebooks using `--notebook <name>` or `--notebook-id <int>`.
 
-1. Create an entry with content and tags:
+1. Create an entry with content, tags, and optional `--author` (overrides `[user] name` in `configuration.ini`):
 ```bash
-python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 001" --content "Initial setup" --tags "setup,test"
+python peb.py create-entry --notebook "Lab Work 2025" --title "Experiment 001" --content "Initial setup" --tags "setup,test" --author "Dr. Ada"
 ```
 
 2. Create an entry with attachments (comma-separated `--attachments` or repeatable `--attachment`):
@@ -142,7 +147,7 @@ python peb.py list-entries --notebook "Lab Work 2025" --tag "analysis"
 
 ### Note Management
 
-Notes can target an entry via `--notebook` (or `--notebook-id`) + `--entry`, or directly via `--entry-id <int>`, with optional `--attachment` / `--attachments` and `--tags`.
+Notes can target an entry via `--notebook` (or `--notebook-id`) + `--entry`, or directly via `--entry-id <int>`, with optional `--attachment` / `--attachments`, `--tags`, and `--author`.
 
 1. Add a note to an entry:
 ```bash

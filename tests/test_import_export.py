@@ -591,3 +591,76 @@ class TestProjEBImportExport(ProjEBTestCase):
             list((self.base_dir / 'exp_guard').glob('.projeb_export_*.tmp')),
             [],
         )
+
+    def test_import_export_utc_legacy_timestamps_and_author(self):
+        """Export/import preserves UTC/legacy timestamps, author, and arity."""
+        nb_id = self.make_notebook('AuthorRoundNB', 'd')
+        self.make_entry(
+            notebook_id=nb_id,
+            title='WithAuthor',
+            content='body',
+            author='Dr. Ada',
+        )
+        self.make_note(entry_id=1, content='note', author='Grace')
+
+        out_json = self.base_dir / 'author_round.json'
+        self.assert_ok(self.peb.export_data(Args(output=str(out_json))))
+        snap = self.peb.db.get_export_data()
+        self.assertEqual(snap['entries'][0][5], 'Dr. Ada')
+        self.assertEqual(snap['notes'][0][4], 'Grace')
+
+        self.peb.db.close()
+        os.remove(self.db_file)
+        self.peb = ProjEB(api_mode=True)
+        self.assert_ok(self.peb.import_data(Args(file=str(out_json))))
+        self.assertEqual(self.peb.db.get_export_data(), snap)
+
+        # Legacy 4/5-element entries and 3/4-element notes still import
+        legacy_json = self.base_dir / 'legacy_arity.json'
+        legacy_json.write_text(
+            json.dumps({
+                'notebooks': [
+                    [1, 'LegNB', 'd', '2025-01-01 08:00:00', 'active']
+                ],
+                'entries': [
+                    [1, 1, 'E4', 'c'],
+                    [2, 1, 'E5', 'c', '2025-01-02 09:00:00'],
+                ],
+                'notes': [
+                    [1, 1, 'N3'],
+                    [2, 2, 'N4', '2025-01-02T09:05:00Z'],
+                ],
+            }),
+            encoding='utf-8',
+        )
+        self.assert_ok(self.peb.import_data(Args(file=str(legacy_json))))
+        e5 = self.peb.db.get_entry_by_title(
+            self.peb.db.get_notebook_by_name('LegNB')[0], 'E5'
+        )
+        self.assertEqual(e5[4], '2025-01-02 09:00:00')
+        self.assertIsNone(e5[5])
+
+        # Invalid timestamps and bad author values are rejected cleanly
+        for idx, bad_payload in enumerate((
+            {
+                'notebooks': [[1, 'BadTS', 'd', 'not-a-ts', 'active']],
+            },
+            {
+                'notebooks': [[1, 'B', 'd', '2025-01-01T00:00:00Z', 'active']],
+                'entries': [[1, 1, 'E', 'c', 'bad-ts']],
+            },
+            {
+                'notebooks': [[1, 'B', 'd', '2025-01-01T00:00:00Z', 'active']],
+                'entries': [[1, 1, 'E', 'c', '2025-01-01T00:00:00Z', '   ']],
+            },
+            {
+                'notebooks': [[1, 'B', 'd', '2025-01-01T00:00:00Z', 'active']],
+                'entries': [[1, 1, 'E', 'c', '2025-01-01T00:00:00Z']],
+                'notes': [[1, 1, 'n', '2025-01-01T00:00:00Z', 'a\x00b']],
+            },
+        )):
+            bad_file = self.base_dir / f'bad_{idx}.json'
+            bad_file.write_text(json.dumps(bad_payload), encoding='utf-8')
+            self.assert_fail(
+                self.peb.import_data(Args(file=str(bad_file))), 'Import failed'
+            )

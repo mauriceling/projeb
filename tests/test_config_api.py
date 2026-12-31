@@ -330,3 +330,42 @@ class TestProjEBConfigAndAPI(ProjEBTestCase):
         self.assertEqual(out_buf.getvalue(), '')
         self.assertIn('Error creating notebook', err_buf.getvalue())
         self.assertIn('Error merging tags', err_buf.getvalue())
+
+    def test_optional_user_name_config(self):
+        """Optional [user] name loads cleanly and rejects NUL bytes."""
+        cfg = self.base_dir / 'user_cfg.ini'
+        cfg.write_text(
+            self.config_path.read_text(encoding='utf-8')
+            + '\n[user]\nname =  Dr. Ada  \n',
+            encoding='utf-8',
+        )
+        os.environ['PROJEB_CONFIG'] = str(cfg)
+        user_peb = ProjEB(api_mode=True)
+        try:
+            self.assertEqual(user_peb._get_default_author(), 'Dr. Ada')
+        finally:
+            user_peb.db.close()
+
+        blank_cfg = self.base_dir / 'blank_user_cfg.ini'
+        blank_cfg.write_text(
+            self.config_path.read_text(encoding='utf-8')
+            + '\n[user]\nname =    \n',
+            encoding='utf-8',
+        )
+        os.environ['PROJEB_CONFIG'] = str(blank_cfg)
+        blank_peb = ProjEB(api_mode=True)
+        try:
+            self.assertIsNone(blank_peb._get_default_author())
+        finally:
+            blank_peb.db.close()
+
+        bad_cfg = self.base_dir / 'bad_user_cfg.ini'
+        bad_cfg.write_text(
+            self.config_path.read_text(encoding='utf-8')
+            + '\n[user]\nname = bad\x00name\n',
+            encoding='utf-8',
+        )
+        os.environ['PROJEB_CONFIG'] = str(bad_cfg)
+        with self.assertRaises(RuntimeError) as ctx:
+            ProjEB(api_mode=True)
+        self.assertIn('[user]', str(ctx.exception))

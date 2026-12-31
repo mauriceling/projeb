@@ -1,4 +1,6 @@
+import contextlib
 from datetime import datetime
+import io
 import sqlite3
 from unittest import mock
 
@@ -474,8 +476,8 @@ class TestProjEBCore(ProjEBTestCase):
             self.assertIsInstance(parse_ts(ts), datetime)
 
     def test_schema_fk_indexes_and_api_surface(self):
-        """FK secondary indexes exist, 0.4.1 bumped, dead methods gone."""
-        self.assertEqual(self.peb.version(Args())['data']['version'], '0.4.1')
+        """FK secondary indexes exist, 0.5.0 bumped, dead methods gone."""
+        self.assertEqual(self.peb.version(Args())['data']['version'], '0.5.0')
         self.assertFalse(hasattr(Database, 'search_by_tag'))
         self.assertFalse(hasattr(self.peb, 'create_tag'))
 
@@ -498,3 +500,84 @@ class TestProjEBCore(ProjEBTestCase):
         self.assertTrue(self.peb.db.create_database())
         cur.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
         self.assertTrue(expected.issubset({row[0] for row in cur.fetchall()}))
+
+    def test_author_attribution_and_override(self):
+        """Entries/notes use [user] name by default, overridden by --author."""
+        nb_id = self.make_notebook('AuthNB', 'd')
+        e_none = self.make_entry(
+            notebook_id=nb_id, title='NoAuth', content='body authprobe'
+        )
+        e_cli = self.make_entry(
+            notebook_id=nb_id,
+            title='ExplicitAuth',
+            content='body authprobe',
+            author='  Dr. Ada  ',
+        )
+        self.peb.config['user'] = {'name': 'Default User'}
+        e_cfg = self.make_entry(
+            notebook_id=nb_id, title='CfgAuth', content='body authprobe'
+        )
+        n_cfg = self.make_note(entry_id=e_none, content='note authprobe')
+        n_cli = self.make_note(
+            entry_id=e_none, content='note authprobe 2', author='Grace'
+        )
+
+        entries = {
+            e['ID']: e for e in self.peb.list_entries(
+                Args(notebook_id=nb_id)
+            )['data']
+        }
+        self.assertIsNone(entries[e_none]['Author'])
+        self.assertEqual(entries[e_cli]['Author'], 'Dr. Ada')
+        self.assertEqual(entries[e_cfg]['Author'], 'Default User')
+
+        notes = {
+            n['ID']: n for n in self.peb.list_notes(
+                Args(entry_id=e_none)
+            )['data']
+        }
+        self.assertEqual(notes[n_cfg]['Author'], 'Default User')
+        self.assertEqual(notes[n_cli]['Author'], 'Grace')
+
+        hits = {
+            (r['Type'], r['ID']): r
+            for r in self.peb.search(Args(query='authprobe'))['data']
+        }
+        self.assertEqual(hits[('entry', e_cli)]['Author'], 'Dr. Ada')
+        self.assertEqual(hits[('note', n_cfg)]['Author'], 'Default User')
+        self.assertEqual(hits[('note', n_cli)]['Author'], 'Grace')
+
+        for bad_author in ('   ', 'bad\x00author'):
+            self.assert_fail(
+                self.peb.create_entry(
+                    Args(
+                        notebook_id=nb_id,
+                        title='BadAuthE',
+                        content='c',
+                        author=bad_author,
+                    )
+                ),
+                'Author name',
+            )
+            self.assert_fail(
+                self.peb.create_note(
+                    Args(entry_id=e_none, content='c', author=bad_author)
+                ),
+                'Author name',
+            )
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            for bad in ('   ', 'a\x00b', 123):
+                self.assertIsNone(
+                    self.peb.db.create_entry(
+                        nb_id, f'Direct_{bad}', 'c', author=bad
+                    )
+                )
+                self.assertIsNone(
+                    self.peb.db.create_note(e_none, 'c', author=bad)
+                )
+        self.assertEqual(out.getvalue(), '')
+        self.assertIn('Error creating entry', err.getvalue())
+        self.assertIn('Error creating note', err.getvalue())

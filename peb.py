@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import zipfile
 
-PROJEB_VERSION = "0.4.1"
+PROJEB_VERSION = "0.5.0"
 
 
 def _emit_api_json(payload):
@@ -76,7 +76,8 @@ class ProjEB:
         try:
             self.db = Database(
                 self.config['database']['file'],
-                attachments_dir=self.config['attachments']['dir']
+                attachments_dir=self.config['attachments']['dir'],
+                backup_dir=self.config['backup']['dir'],
             )
             # Verify database connection works
             if not self.db.connect():
@@ -152,7 +153,31 @@ class ProjEB:
                 str(config_dir / val_path)
             )
 
+        if 'user' in config and 'name' in config['user']:
+            raw_user = config['user']['name']
+            if '\x00' in raw_user:
+                raise RuntimeError("Invalid 'name' in [user] section")
+
         return config
+
+    def _get_default_author(self):
+        """Return optional default author from [user] name, or None."""
+        if 'user' not in self.config or 'name' not in self.config['user']:
+            return None
+        name = self.config['user']['name'].strip()
+        return name if name else None
+
+    def _resolve_author(self, args):
+        """Resolve author from --author flag or [user] name."""
+        raw = getattr(args, 'author', None)
+        if raw is not None:
+            if not isinstance(raw, str) or '\x00' in raw:
+                raise ValueError("Author name contains invalid NUL byte")
+            stripped = raw.strip()
+            if not stripped:
+                raise ValueError("Author name cannot be empty")
+            return stripped
+        return self._get_default_author()
 
     def _ensure_directories(self):
         """Ensure required directories exist"""
@@ -559,6 +584,7 @@ class ProjEB:
                 'Title': entry[2],
                 'Content': entry[3],
                 'Created': entry[4],
+                'Author': entry[5],
                 'Attachments': counts.get(entry[0], 0),
             })
         return self._output("Entries:", formatted_entries)
@@ -601,11 +627,17 @@ class ProjEB:
                     None
                 )
 
+        try:
+            author = self._resolve_author(args)
+        except ValueError as e:
+            return self._output(f"Failed to create entry: {e}", None)
+
         entry_id = self.db.create_entry(
             notebook_id,
             title.strip(),
             args.content,
-            attachments
+            attachments,
+            author=author,
         )
         
         failed_tags = []
@@ -703,7 +735,14 @@ class ProjEB:
                     f"Failed to create note: Attachment not found: {missing}",
                     None
                 )
-        note_id = self.db.create_note(entry_id, args.content, attachments)
+        try:
+            author = self._resolve_author(args)
+        except ValueError as e:
+            return self._output(f"Failed to create note: {e}", None)
+
+        note_id = self.db.create_note(
+            entry_id, args.content, attachments, author=author
+        )
         
         failed_tags = []
         if note_id and args.tags:
@@ -746,6 +785,7 @@ class ProjEB:
                 'EntryID': note[1],
                 'Content': note[2],
                 'Created': note[3],
+                'Author': note[4],
                 'Attachments': counts.get(note[0], 0),
             })
         return self._output("Notes:", formatted_notes)
@@ -962,7 +1002,8 @@ class ProjEB:
                 'EntryID': result[6],
                 'Title': result[2],
                 'Content': result[3],
-                'Created': result[4]
+                'Created': result[4],
+                'Author': result[7],
             })
         return self._output("Search results:", formatted_results)
 
@@ -1398,7 +1439,8 @@ class ProjEB:
                 # Reconnect to database
                 self.db = Database(
                     str(db_path),
-                    attachments_dir=str(attachments_dir)
+                    attachments_dir=str(attachments_dir),
+                    backup_dir=self.config['backup']['dir'],
                 )
                 if not self.db.connect():
                     raise RuntimeError("Database connection failed")
@@ -1434,7 +1476,8 @@ class ProjEB:
                 try:
                     self.db = Database(
                         str(db_path),
-                        attachments_dir=str(attachments_dir)
+                        attachments_dir=str(attachments_dir),
+                        backup_dir=self.config['backup']['dir'],
                     )
                     self.db.connect()
                 except (sqlite3.Error, OSError, RuntimeError):
@@ -1695,6 +1738,10 @@ def main():
         help='Attachment file path (repeatable; supports paths with commas)',
     )
     entry_create.add_argument('--tags', help='Comma-separated list of tags')
+    entry_create.add_argument(
+        '--author',
+        help='Author name (overrides [user] name in configuration.ini)',
+    )
 
     entry_list = subparsers.add_parser('list-entries', help='List entries')
     entry_list.add_argument('--notebook', help='Filter by notebook name')
@@ -1744,6 +1791,10 @@ def main():
         help='Attachment file path (repeatable; supports paths with commas)',
     )
     note_create.add_argument('--tags', help='Comma-separated list of tags')
+    note_create.add_argument(
+        '--author',
+        help='Author name (overrides [user] name in configuration.ini)',
+    )
 
     note_list = subparsers.add_parser('list-notes', help='List notes for an entry')
     note_list.add_argument('--entry-id', type=int, help='Entry ID')
