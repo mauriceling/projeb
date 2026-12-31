@@ -22,6 +22,7 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 
 ### Note Management
 - Add notes to existing entries (by `--entry-id` or `--notebook`/`--notebook-id` + `--entry`)
+- Erratum support via `--supersedes <note_id>` (append-only corrections within the same entry)
 - Support for text content and attachments
 - Tag-based organization
 - Chronological tracking
@@ -33,7 +34,7 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 
 ### File Management
 - Secure attachment handling
-- Automatic UUID-based file renaming on storage
+- Automatic UUID-based file renaming on storage with SHA-256 checksums
 - Original filename preservation in SQLite metadata
 - Repeatable `--attachment <path>` support (safe for paths containing commas) alongside `--attachments`
 - Attachment retrieval commands: `list-attachments`, `export-attachment`, and `open-attachment`
@@ -49,6 +50,8 @@ A command-line based electronic laboratory notebook (ELN) system that helps rese
 - Atomic JSON import with relationship remapping
 - ZIP backup and restore (database + attachments; default timestamped file or custom `--output` path)
 - Enforced SQLite foreign keys (`PRAGMA foreign_keys = ON`), versioned `PRAGMA user_version` schema migrations with automatic pre-migration backups, UTC ISO-8601 timestamps (`...Z`), and optional author attribution
+- Entry-to-entry provenance links (`link-entries`, `unlink-entries`, `list-entry-links`)
+- Integrity verification (`verify`) checking SQLite integrity, foreign keys, errata invariants, missing/orphan attachment files, and SHA-256 checksums
 - Data integrity protection
 
 ## Installation
@@ -149,14 +152,24 @@ python peb.py list-entries --notebook "Lab Work 2025" --tag "analysis"
 
 Notes can target an entry via `--notebook` (or `--notebook-id`) + `--entry`, or directly via `--entry-id <int>`, with optional `--attachment` / `--attachments`, `--tags`, and `--author`.
 
-1. Add a note to an entry:
+1. Add a note (or erratum superseding an earlier note) to an entry:
 ```bash
 python peb.py create-note --notebook "Lab Work 2025" --entry "Experiment 001" --content "Updated protocol" --attachment "data.csv" --tags "protocol"
+python peb.py create-note --entry-id 1 --content "Erratum: corrected concentration" --supersedes 1
 ```
 
-2. List notes for an entry (includes `Attachments` counts):
+2. List notes for an entry (includes `Attachments` counts and `SupersedesNoteID`):
 ```bash
 python peb.py list-notes --notebook "Lab Work 2025" --entry "Experiment 001"
+```
+
+### Entry Provenance Links
+
+1. Link two entries, list links for an entry, or remove a link:
+```bash
+python peb.py link-entries --source-entry-id 2 --target-entry-id 1 --link-type "follows"
+python peb.py list-entry-links --entry-id 2
+python peb.py unlink-entries --source-entry-id 2 --target-entry-id 1 --link-type "follows"
 ```
 
 ### Attachment Retrieval
@@ -233,6 +246,12 @@ python peb.py backup --output "custom_backup.zip"
 4. Restore from a ZIP backup:
 ```bash
 python peb.py restore --backup-file "backups/backup_20250401_120000.zip"
+```
+
+5. Verify database integrity, foreign keys, errata links, and attachment SHA-256 checksums (pass `--backfill-checksums` to compute checksums for legacy attachments):
+```bash
+python peb.py verify
+python peb.py verify --backfill-checksums
 ```
 
 ## Sample Workflow

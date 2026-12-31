@@ -257,6 +257,7 @@ class TestProjEBConfigAndAPI(ProjEBTestCase):
                 'skipped_entries': 1,
                 'skipped_notes': 0,
                 'skipped_attachments': 0,
+                'skipped_entry_links': 0,
             },
         )
         self.assert_fail(self.peb.import_data(Args(file='no_such_s9.json')))

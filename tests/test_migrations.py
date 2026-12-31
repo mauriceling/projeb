@@ -193,7 +193,8 @@ class TestProjEBMigrationsAndConstraints(unittest.TestCase):
             )
             try:
                 self.assertEqual(
-                    db.conn.execute("PRAGMA user_version").fetchone()[0], 1
+                    db.conn.execute("PRAGMA user_version").fetchone()[0],
+                    SCHEMA_VERSION,
                 )
                 self.assertEqual(
                     db.conn.execute("PRAGMA foreign_keys").fetchone()[0], 1
@@ -224,7 +225,7 @@ class TestProjEBMigrationsAndConstraints(unittest.TestCase):
 
         self.assertEqual(out.getvalue(), '')
         self.assertIn('Pre-migration database backup created:', err.getvalue())
-        backups = list(bak_dir.glob('legacy_pre_migration_v0_to_v1_*.db'))
+        backups = list(bak_dir.glob('legacy_pre_migration_v0_to_v2_*.db'))
         self.assertEqual(len(backups), 1)
         bak_conn = sqlite3.connect(str(backups[0]))
         try:

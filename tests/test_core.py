@@ -476,8 +476,8 @@ class TestProjEBCore(ProjEBTestCase):
             self.assertIsInstance(parse_ts(ts), datetime)
 
     def test_schema_fk_indexes_and_api_surface(self):
-        """FK secondary indexes exist, 0.5.0 bumped, dead methods gone."""
-        self.assertEqual(self.peb.version(Args())['data']['version'], '0.5.0')
+        """FK secondary indexes exist, 0.6.0 bumped, dead methods gone."""
+        self.assertEqual(self.peb.version(Args())['data']['version'], '0.6.0')
         self.assertFalse(hasattr(Database, 'search_by_tag'))
         self.assertFalse(hasattr(self.peb, 'create_tag'))
 

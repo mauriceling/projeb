@@ -54,6 +54,7 @@ class TestProjEBImportExport(ProjEBTestCase):
             [
                 'attachments',
                 'entries',
+                'entry_links',
                 'entry_tags',
                 'note_tags',
                 'notebooks',
